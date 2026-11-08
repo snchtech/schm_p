@@ -1,0 +1,114 @@
+Тоді ми вже звузили проблему. `Internal Proxy Error` — це повідомлення, яке генерує твій `customfetch` у блоці `catch`, а не помилка Oracle чи Express API.
+
+На твоєму скриншоті є такий код:
+
+```
+catch (error) {
+  console.error(
+    '❌ Critical Error in customFetch Proxy:',
+    error.message
+  )
+
+  return NextResponse.json(
+    {
+      message: 'Internal Proxy Error',
+      error: error.message
+    },
+    { status: 500 }
+  )
+}
+```
+
+Тобто десь усередині `try` виникає виняток, але ти зараз бачиш лише загальне повідомлення.
+
+### 1. Спочатку знайдемо справжню помилку
+
+Тимчасово заміни `catch` у `customfetch/route.js` на:
+
+```
+catch (error) {
+  console.error('CUSTOMFETCH ERROR:', error)
+  console.error('ERROR MESSAGE:', error?.message)
+  console.error('ERROR STACK:', error?.stack)
+
+  return NextResponse.json(
+    {
+      message: 'Internal Proxy Error',
+      error: error?.message,
+      stack: process.env.NODE_ENV === 'development'
+        ? error?.stack
+        : undefined
+    },
+    { status: 500 }
+  )
+}
+```
+
+Тепер у DevTools → Network → Response ти побачиш не лише `Internal Proxy Error`, а й поле `error` з конкретною причиною. Stack показуй лише в development.
+
+### 2. Є ще одна ймовірна причина
+
+На скриншоті `customfetch` для PDF використовує:
+
+```
+return new NextResponse(response.body, {
+  status: response.status,
+  headers: {
+    'Content-Type': contentType,
+    'Content-Length': response.headers.get('content-length') || '',
+    'Content-Disposition':
+      response.headers.get('content-disposition') || '',
+    'Cache-Control': 'private, no-store, must-revalidate',
+    'X-Content-Type-Options': 'nosniff',
+  },
+})
+```
+
+Я підозрюю проблему з формуванням бінарної відповіді, зокрема з передачею порожніх значень HTTP-заголовків.
+
+Для перевірки заміни весь блок `if (isBinary && response.ok)` на:
+
+```
+if (isBinary && response.ok) {
+  console.log('PDF PROXY: початок читання')
+
+  const arrayBuffer = await response.arrayBuffer()
+
+  console.log('PDF PROXY: отримано байтів:', arrayBuffer.byteLength)
+
+  return new NextResponse(arrayBuffer, {
+    status: response.status,
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  })
+}
+```
+
+Якщо після цього PDF почне відображатися, причина була в обробці потоку або заголовків на рівні Next.js, а не у файлі в Oracle.
+
+### 3. Додатково перевір `fetchData`
+
+Твій `fetchData` має отримувати файл так:
+
+```
+const pdfBlob = await fetchData(
+  `/api/attachments/files/${assetId}`,
+  'GET',
+  { responseType: 'blob' }
+)
+
+if (!(pdfBlob instanceof Blob)) {
+  throw new Error('API не повернуло Blob')
+}
+
+const previewUrl = URL.createObjectURL(pdfBlob)
+```
+
+У твоєму коді `responseType` використовується для визначення того, чи потрібно викликати `res.blob()` замість `res.json()`.
+
+Наразі я б не переписував `api.js` повністю. Спочатку перевірив би саме `customfetch`, оскільки повідомлення `Internal Proxy Error` формується там.
+
+Після цих двох змін надішли мені значення поля `error` із Network → Response. Воно дозволить визначити точну причину 500, замість того щоб перебирати можливі варіанти.

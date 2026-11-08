@@ -1,0 +1,170 @@
+ВИПРАВЛЕННЯ PDF PREVIEW: Next.js customfetch -> Express -> Oracle BLOB
+JavaScript, Next.js App Router, route/controller/service/repository без TypeScript
+
+ДІАГНОСТИКА
+На скриншотах видно, що customfetch передає лише Authorization, для GET не додає Content-Type, отримує upstream response і для PDF/image/octet-stream створює NextResponse(response.body). У fetchData є isBlobResponse = data?.responseType === 'blob' і читання res.blob(). Це загалом правильний напрямок. Але помилка 500 від Next.js може виникнути, коли проксі повертає потік з некоректно перенесеним Content-Length, коли upstream відповідь іншого MIME (наприклад application/problem+json), або коли обробка помилки на клієнті намагається трактувати двійкові дані як JSON. За одними скриншотами не можна встановити точну причину 500 — перевірити terminal Next.js, вкладку Network, тіло відповіді /api/rest/customfetch.
+
+1. ЗАМІНИТИ route.js для /api/rest/customfetch
+
+import { NextResponse } from 'next/server'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
+
+const REMOTE_API = process.env.MAIN_API_URL
+
+export async function POST(req) {
+  try {
+    if (!REMOTE_API) {
+      return NextResponse.json({ message: 'MAIN_API_URL not configured' }, { status: 500 })
+    }
+    const { url, options = {} } = await req.json()
+    if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//')) {
+      return NextResponse.json({ message: 'Invalid API path' }, { status: 400 })
+    }
+    const token = req.cookies.get('accessToken')?.value
+    if (!token) return NextResponse.json({ message: 'Unauthorized' }, { status: 401 })
+
+    // Не дозволяємо клієнту керувати повною URL: only relative API path.
+    const target = new URL(url, REMOTE_API)
+    const method = String(options.method || 'GET').toUpperCase()
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      return NextResponse.json({ message: 'Unsupported method' }, { status: 405 })
+    }
+    const headers = { Authorization: `Bearer ${token}` }
+    const init = { method, headers, cache: 'no-store', redirect: 'manual' }
+    if (method === 'GET') {
+      const query = { ...(options.body || {}) }
+      delete query.responseType
+      for (const [key, value] of Object.entries(query)) {
+        if (value !== undefined && value !== null) target.searchParams.set(key, String(value))
+      }
+    } else if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      init.body = JSON.stringify(options.body)
+    }
+
+    const upstream = await fetch(target, init)
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream'
+    const requestedBlob = options.responseType === 'blob'
+    const binary = requestedBlob || /^(application\/pdf|image\/|application\/octet-stream)/i.test(contentType)
+
+    if (binary && upstream.ok) {
+      // Найстабільніший спосіб для невеликих вкладень: буферизувати на проксі.
+      // НЕ копіювати Content-Length з upstream, NextResponse сам його сформує.
+      const bytes = await upstream.arrayBuffer()
+      const responseHeaders = new Headers({
+        'Content-Type': contentType,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      const disposition = upstream.headers.get('content-disposition')
+      if (disposition) responseHeaders.set('Content-Disposition', disposition)
+      return new NextResponse(bytes, { status: upstream.status, headers: responseHeaders })
+    }
+
+    const raw = await upstream.text()
+    const headersOut = new Headers({
+      'Content-Type': contentType,
+      'Cache-Control': 'private, no-store',
+    })
+    return new NextResponse(raw, { status: upstream.status, headers: headersOut })
+  } catch (err) {
+    console.error('[customfetch] proxy error', err)
+    return NextResponse.json({ message: 'Proxy error', detail: err.message }, { status: 500 })
+  }
+}
+
+ВАЖЛИВО: якщо MAIN_API_URL містить шлях /api, URL('/attachments/...', base) скине цей шлях. Тоді нормалізуй базовий URL/шлях відповідно до фактичного роутингу. Впевнись, що MAIN_API_URL — довірена конфігурація, а доступні URL шляхи обмежені потрібним API prefix. Не приймай абсолютні URL від клієнта.
+
+2. ВИПРАВИТИ fetchData В api.js
+
+export const fetchData = async (url, method = 'GET', data = {}) => {
+  const isBlob = data?.responseType === 'blob'
+  const bodyData = isBlob ? { ...data, responseType: 'blob' } : data
+
+  const request = () => fetch('/api/rest/customfetch', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, options: { method, body: bodyData, responseType: isBlob ? 'blob' : undefined } }),
+  })
+
+  let response = await request()
+  if (response.status === 401) {
+    const refresh = await fetch('/api/auth/refreshtoken', { method: 'POST', credentials: 'include' })
+    if (!refresh.ok) throw new Error('Session expired')
+    response = await request()
+  }
+  if (!response.ok) {
+    const msg = await response.text()
+    throw new Error(`HTTP ${response.status}: ${msg.slice(0, 500)}`)
+  }
+  if (isBlob) {
+    const blob = await response.blob()
+    if (!blob.size) throw new Error('Empty file response')
+    return blob
+  }
+  const contentType = response.headers.get('content-type') || ''
+  if (contentType.includes('application/json')) return response.json()
+  return response.text()
+}
+
+Примітка: якщо хочеш зберегти свою поточну реалізацію refreshPromise/isRefreshing, не замінюй її повністю. Збережи існуючий refresh блок, але застосуй окреме читання Blob, error text, і не губи responseType. В route.js зчитуй options.responseType (не лише options.body.responseType).
+
+3. ВИКЛИК У МОДАЛЬНОМУ ВІКНІ
+
+import { useEffect, useState } from 'react'
+
+function useAttachmentPreview(assetId, fetchData) {
+  const [previewUrl, setPreviewUrl] = useState(null)
+  const [mime, setMime] = useState('')
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    let objectUrl
+    setPreviewUrl(null)
+    setError('')
+    if (!assetId) return
+    ;(async () => {
+      try {
+        const blob = await fetchData(`/api/attachments/files/${assetId}`, 'GET', { responseType: 'blob' })
+        if (!alive) return
+        const nextUrl = URL.createObjectURL(blob)
+        objectUrl = nextUrl
+        setMime(blob.type)
+        setPreviewUrl(nextUrl)
+      } catch (e) {
+        if (alive) setError(e.message)
+      }
+    })()
+    return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl) }
+  }, [assetId, fetchData])
+
+  return { previewUrl, mime, error }
+}
+
+// Використання всередині модалки:
+// const { previewUrl, mime, error } = useAttachmentPreview(selectedAttachment?.assetId, fetchData)
+// {error && <Alert severity="error">{error}</Alert>}
+// {previewUrl && mime.includes('pdf') && <iframe title="PDF preview" src={previewUrl} style={{width:'100%',height:600,border:0}} />}
+// {previewUrl && mime.startsWith('image/') && <img src={previewUrl} alt="Attachment" style={{maxWidth:'100%'}} />}
+
+ВАЖЛИВО: Якщо PDF заблокований політикою CSP, перевірити frame-src blob:; для зображень img-src blob:. Якщо API видає Content-Disposition: attachment, iframe може ініціювати завантаження; для preview використовувати inline. Для SVG варто розглянути санітизацію або завантаження, а не inline-перегляд недовіреного вмісту.
+
+4. ДІАГНОСТИКА 500
+
+A. DevTools > Network > POST /api/rest/customfetch: статус, Response body, Content-Type, Size.
+B. Next.js terminal: реальний stack trace [customfetch] proxy error.
+C. Тимчасово додати console.log({upstreamStatus:upstream.status, contentType, requestedBlob}) перед обробкою.
+D. Перевірити, чи є 200 на Express URL, але 500 саме на Next.js POST proxy.
+E. Перевірити чи responseType:'blob' передається до route.js, і чи не викликається res.json() для PDF.
+F. При помилці 500 не повертати PDF у JSON; виводити текст помилки, але без токенів та внутрішніх шляхів у production.
+G. Не передавати Content-Length, Content-Encoding, Transfer-Encoding, Connection вручну з upstream до NextResponse.
+H. Якщо файли великі, після виправлення переходити на streaming response без буферизації і без копіювання hop-by-hop заголовків; для повноцінного PDF seek підтримати Range/206, але для невеликих PDF iframe може працювати й без нього.
+
+5. АРХІТЕКТУРА
+Next.js client -> POST /api/rest/customfetch (cookie) -> Next.js route adds Bearer -> Express GET /api/attachments/files/:assetId -> Oracle FILE_ASSET.FILE_CONTENT -> PDF bytes -> Next.js returns binary -> fetchData .blob() -> URL.createObjectURL -> iframe.
+
+Ніколи не класти accessToken в URL і не відкривати захищений Express URL напряму в iframe, якщо він вимагає Authorization Bearer. object URL blob: дає змогу переглядати PDF без розкриття токена.

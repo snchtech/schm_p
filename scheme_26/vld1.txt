@@ -1,0 +1,252 @@
+Так. Я рекомендую обов'язково проводити валідацію даних на рівні API для всіх операцій створення та редагування, включно з альбомами, схемами, версіями та графічними об'єктами.
+
+Але для твого проєкту на Node.js + Express + Oracle 21 я б не будував складну систему валідації. Достатньо одного централізованого механізму, який легко розширювати.
+
+## 1. Чому валідація на frontend недостатня
+
+У тебе Next.js передає дані в Express API, який записує їх в Oracle.
+
+Навіть якщо MUI-форма перевіряє назву альбому, користувач або інший клієнт може напряму надіслати API:
+
+```
+{
+  "name": "",
+  "description": 12345,
+  "departmentId": "invalid",
+  "status": "UNKNOWN"
+}
+```
+
+Без перевірки на API ці значення можуть потрапити до SQL-запиту або викликати помилку Oracle.
+
+Валідація потрібна на трьох рівнях:
+
+| Рівень   | Що перевіряє                                                     |
+| -------- | ---------------------------------------------------------------- |
+| Frontend | Зручність користувача, обов'язкові поля, підказки                |
+| API      | Формат, типи, допустимі значення, структура запиту               |
+| Oracle   | `NOT NULL`, `FOREIGN KEY`, `UNIQUE`, `CHECK` та цілісність даних |
+
+Ці рівні доповнюють один одного.
+
+## 2. Який підхід я рекомендую
+
+Для Express найзручніше використовувати Zod або Joi. Для твого JavaScript-проєкту я б обрав Zod.
+
+Перевага — можна описати правила в одному файлі й використовувати їх для багатьох endpoint.
+
+Встановлення:
+
+```
+npm install zod
+```
+
+### Приклад структури API
+
+```
+src/
+├── routes/
+│   ├── album.routes.js
+│   └── scheme.routes.js
+├── controllers/
+│   ├── album.controller.js
+│   └── scheme.controller.js
+├── services/
+│   ├── album.service.js
+│   └── scheme.service.js
+├── repositories/
+│   ├── album.repository.js
+│   └── scheme.repository.js
+├── validators/
+│   ├── album.schema.js
+│   ├── scheme.schema.js
+│   └── docObject.schema.js
+└── middlewares/
+    └── validate.js
+```
+
+## 3. Приклад валідації альбому
+
+`validators/album.schema.js`
+
+```
+const { z } = require('zod')
+
+const createAlbumSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+
+  description: z.string().trim().max(2000)
+    .nullish(),
+
+  departmentId: z.number().int().positive(),
+
+  code: z.string().trim().max(50)
+    .nullish()
+}).strict()
+
+module.exports = {
+  createAlbumSchema
+}
+```
+
+Це приклад полів: фактичні назви, типи та обов'язковість потрібно узгодити з твоєю таблицею альбомів.
+
+Тут `.strict()` забороняє невідомі поля. Наприклад, користувач не зможе передати `createdBy`, `isAdmin` або інші поля, яких немає в схемі.
+
+### Універсальний middleware
+
+`middlewares/validate.js`
+
+```
+function validate(schema, source = 'body') {
+  return (req, res, next) => {
+    const result = schema.safeParse(req[source])
+
+    if (!result.success) {
+      return res.status(400).json({
+        success: false,
+        code: 'VALIDATION_ERROR',
+        errors: result.error.issues.map(issue => ({
+          field: issue.path.join('.'),
+          message: issue.message
+        }))
+      })
+    }
+
+    req.validated = {
+      ...(req.validated || {}),
+      [source]: result.data
+    }
+
+    next()
+  }
+}
+
+module.exports = validate
+```
+
+### Підключення в route
+
+```
+const express = require('express')
+const router = express.Router()
+
+const validate = require('../middlewares/validate')
+const { createAlbumSchema } = require('../validators/album.schema')
+const albumController = require('../controllers/album.controller')
+
+router.post(
+  '/',
+  authenticate,
+  authorize('album:create'),
+  validate(createAlbumSchema),
+  albumController.create
+)
+```
+
+Тут `authenticate` та `authorize` — умовні назви твоїх middleware доступу.
+
+Контролер працює вже з перевіреними даними:
+
+```
+async function create(req, res, next) {
+  try {
+    const album = await albumService.create(
+      req.validated.body,
+      req.user
+    )
+
+    return res.status(201).json({
+      success: true,
+      data: album
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+```
+
+Таким чином, контролер не містить десятків перевірок `if`.
+
+## 4. Що саме потрібно перевіряти у твоєму проєкті
+
+Я б розділив валідацію за типами сутностей.
+
+| Сутність           | Основні перевірки                                 |
+| ------------------ | ------------------------------------------------- |
+| Альбом             | Назва, код, підрозділ, довжина полів              |
+| Схема              | Назва, тип схеми, належність до альбому           |
+| Версія схеми       | Коректність JSON, дозволені операції зі статусом  |
+| `DOC_OBJECT`       | Тип об'єкта, структура JSON, ID, координати       |
+| `DOC_OBJECT_LINK`  | Коректність зв'язків і належність об'єктів версії |
+| `DOC_ASSET_REF`    | Існування файла, об'єкта та версії                |
+| `FILE_ASSET`       | MIME, розмір, допустимий формат, SHA-256          |
+| Параметри об'єктів | Тип значення, допустимі діапазони, ідентифікатори |
+
+Для графічних об'єктів не потрібно описувати абсолютно кожну властивість Konva в Zod. Краще перевіряти обов'язкові поля, типи об'єктів, базову структуру та критичні обмеження.
+
+Наприклад, координати мають бути скінченними числами, а не `NaN` чи `Infinity`.
+
+## 5. Де проводити різні види перевірок
+
+Важливо не змішувати валідацію запиту з бізнес-правилами.
+
+Route
+
+HTTP-запит
+
+Validation middleware (Zod)
+
+Типи, формати, обов'язкові поля, довжина
+
+Controller
+
+Приймає перевірені дані
+
+Service
+
+Права на конкретну схему, статус DRAFT, належність альбому, бізнес-правила
+
+Repository + Oracle
+
+SQL, транзакції, FK, UNIQUE, CHECK
+
+Наприклад, якщо користувач передає `departmentId: 15`, Zod перевірить, що це додатне ціле число. Але чи має користувач право створювати альбом у підрозділі 15 — це вже перевірка в `service`.
+
+Так само `docVersionId` може бути коректним числом, але зберігати зміни в `STABLE`-версію не можна. Це теж бізнес-правило.
+
+## 6. Чи потрібно валідувати всі endpoint?
+
+Не обов'язково створювати окрему складну схему для кожного endpoint. Я б почав із тих, що змінюють дані:
+
+- `POST` — створення альбомів, схем, об'єктів.
+- `PUT/PATCH` — редагування інформації.
+- `DELETE` — перевірка ідентифікаторів та прав.
+- Збереження snapshot — перевірка структури, розміру, версії та посилань.
+- Завантаження файлів — обмеження розміру й типу під час потокового приймання Busboy, перевірка вмісту та хешу після завершення.
+
+Для `GET` достатньо перевіряти параметри URL, пагінацію, сортування та фільтри.
+
+### Ще один нюанс: `POST` і `PATCH`
+
+Для створення альбому назва може бути обов'язковою, а для редагування — необов'язковою.
+
+Тому зручно використовувати:
+
+```
+const updateAlbumSchema = createAlbumSchema.partial()
+```
+
+Але в `PATCH` варто додатково заборонити порожній об'єкт, якщо він не має сенсу, і не дозволяти змінювати серверні поля на кшталт `createdBy`, `createdAt` чи `status` через універсальний endpoint.
+
+## Моя рекомендація для твого проєкту
+
+Я б реалізував один універсальний `validate.js` middleware та окремі Zod-схеми для основних сутностей.
+
+Це невелике доповнення до наявної архітектури `route → controller → service → repository`, яке не потребує перебудови API.
+
+Особливо рекомендую почати з альбомів і схем, оскільки саме там у тебе зараз є прогалини у валідації.
+
+І ще важливо: валідація на API не замінює перевірку прав доступу, а `Zod` не замінює `FOREIGN KEY`, `UNIQUE` та інші обмеження Oracle. Усі три механізми мають працювати разом.
+
+Для продуктивності твого API така валідація звичайних JSON-запитів зазвичай матиме незначні накладні витрати порівняно із запитами до Oracle. Для великих snapshot варто окремо обмежувати розмір тіла запиту та уникати надмірно глибокої перевірки всього Konva JSON.
