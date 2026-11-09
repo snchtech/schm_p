@@ -1,0 +1,267 @@
+Для `ZVT` я рекомендую використовувати ту саму модель, яку ти вже застосовуєш для `NODE` та `EDGE`: `DOC_OBJECT` + `DOC_OBJECT_ATTRIBUTE` + `DOC_OBJECT_LINK`.
+
+Але є одна принципова особливість: ZVT не існує самостійно, а належить конкретному `ZVT_BRANCH`. Тому в БД варто зберігати обидва елементи як окремі `DOC_OBJECT`, а їхню залежність оформити через `DOC_OBJECT_LINK`.
+
+## 1. Як розподілити дані ZVT
+
+За твоїми скриншотами об'єкт ZVT містить чотири основні групи інформації.
+
+| Частина                 | Приклади                                                                       | Де зберігати                                         |
+| ----------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------- |
+| Ідентифікація           | `id`, `createdAt`, `branchId`                                                  | `DOC_OBJECT` + зв'язок                               |
+| Функціональні дані      | `installPlace`, `parameter`, `parameterSuffix`, `functionSuffix`, `recipients` | `OBJECT_JSON`, вибрані поля в `DOC_OBJECT_ATTRIBUTE` |
+| Геометрія та оформлення | `route`, `connection`, `style`, `signal`                                       | `OBJECT_JSON`                                        |
+| Інтеграція              | `catalog.itemId`, `equipmentId`, `telemetry`                                   | `OBJECT_JSON`, ідентифікатори в атрибутах за потреби |
+
+Я б не переносив кожне поле ZVT в `DOC_OBJECT_ATTRIBUTE`. Інакше один прилад створюватиме десятки записів, які практично не використовуються для SQL-пошуку.
+
+Основний принцип: повна конфігурація ZVT зберігається в `OBJECT_JSON`, а в атрибутах — тільки значення, за якими ти плануєш шукати, фільтрувати або формувати звіти.
+
+## 2. Як виглядатимуть об'єкти та зв'язки
+
+NODE або EDGE
+
+Графічний елемент схеми
+
+BRANCH_ATTACHED_TO
+
+ZVT_BRANCH
+
+Окремий DOC_OBJECT · геометрія та точки зламу
+
+ZVT_ON_BRANCH
+
+ZVT 1
+
+chainOrder: 0
+
+ZVT 2
+
+chainOrder: 1
+
+Таким чином:
+
+- `NODE/EDGE` не зберігає масив усіх ZVT.
+- `ZVT_BRANCH` має зв'язок із вихідним графічним об'єктом.
+- Кожен `ZVT` має зв'язок із `ZVT_BRANCH`.
+- Один `ZVT_BRANCH` може містити декілька ZVT.
+- При видаленні `ZVT_BRANCH` відповідні ZVT видаляються в межах тієї самої операції збереження.
+
+Це добре узгоджується з твоєю поточною логікою Zustand.
+
+## 3. Приклад записів у DOC_OBJECT
+
+Припустимо, у схемі є один `ZVT_BRANCH` з ID `branch-001` і два прилади `zvt-001` та `zvt-002`.
+
+| DOC_VERSION_ID | OBJECT_ID  | OBJECT_TYPE | PARENT_OBJECT_ID |
+| -------------- | ---------- | ----------- | ---------------- |
+| 15             | branch-001 | ZVT_BRANCH  | —                |
+| 15             | zvt-001    | ZVT         | branch-001       |
+| 15             | zvt-002    | ZVT         | branch-001       |
+
+`PARENT_OBJECT_ID` тут можна використовувати як додаткову ієрархічну ознаку, якщо така колонка вже є у твоїй структурі. Але я рекомендую основним джерелом зв'язків залишити `DOC_OBJECT_LINK`, щоб не підтримувати дві незалежні моделі зв'язків.
+
+### OBJECT_JSON для ZVT
+
+Для першого приладу з твоїх скриншотів я б зберігав приблизно такий JSON:
+
+```
+{
+  "id": "zvt-001",
+  "kind": "zvt",
+  "createdAt": 1792131569211,
+  "branchId": "branch-001",
+  "attachedTo": {
+    "type": "zvtBranch",
+    "id": "branch-001",
+    "segmentId": 0
+  },
+  "data": {
+    "installPlace": "BСНU",
+    "parameter": "P",
+    "parameterSuffix": "12",
+    "showParameterGraphicMark": true,
+    "functionSuffix": "2",
+    "recipientLabelMode": "M",
+    "recipientCustomText": "",
+    "actionSign": "+",
+    "actionSignPosition": "before",
+    "tag": "",
+    "comment": "",
+    "functionSings": ["A"],
+    "signal": {
+      "enabled": true,
+      "direction": "right"
+    },
+    "recipients": ["1", "4"]
+  },
+  "connection": {
+    "offsetAlongBranch": 140,
+    "chainOrder": 0
+  },
+  "route": {
+    "sourceSide": "auto",
+    "symbolSide": "top",
+    "sourceOffset": 18,
+    "symbolOffset": 12,
+    "branchId": "branch-001",
+    "branchTap": {
+      "mode": "fixed",
+      "segmentIndex": 0,
+      "t": 1
+    }
+  },
+  "style": {
+    "radius": 22,
+    "arrowSize": 8,
+    "signalLength": 82,
+    "parameterGraphicScale": 1
+  },
+  "integration": {
+    "catalog": {
+      "itemId": "",
+      "equipmentId": ""
+    },
+    "telemetry": {
+      "enabled": false,
+      "sensorId": "",
+      "valueField": "value",
+      "timestampField": "timestamp",
+      "qualityField": "quality",
+      "unit": "",
+      "precision": 2,
+      "staleAfterMs": 15000,
+      "showOnCanvas": false
+    }
+  }
+}
+```
+
+Це ілюстративний JSON за твоїми скриншотами, а не вимога змінити поточну модель Zustand. Зокрема, назви `functionSings` і `branchTap` краще залишити такими, як вони реально використовуються у твоєму коді, щоб не порушити відновлення схеми.
+
+## 4. Що записувати в DOC_OBJECT_ATTRIBUTE
+
+Я б почав із невеликого набору:
+
+| OBJECT_ID | ATTRIBUTE_CODE      | Значення        |
+| --------- | ------------------- | --------------- |
+| zvt-001   | INSTALL_PLACE       | BСНU            |
+| zvt-001   | PARAMETER           | P               |
+| zvt-001   | FUNCTION_SUFFIX     | 2               |
+| zvt-001   | CATALOG_ITEM_ID     | якщо заповнений |
+| zvt-001   | EQUIPMENT_ID        | якщо заповнений |
+| zvt-001   | TELEMETRY_SENSOR_ID | якщо заповнений |
+
+Якщо `recipients`, `actionSign` або `parameterSuffix` потрібні для пошуку, їх також можна індексувати.
+
+Але `radius`, `symbolOffset`, `sourceSide`, `arrowSize`, `staleAfterMs` та подібні властивості я б залишив лише в JSON.
+
+Зверни увагу: `PARAMETER` і `FUNCTION_SUFFIX` у прикладі — текстові атрибути. Якщо в тебе є довідник параметрів, пізніше можна додати окремий ідентифікатор `PARAMETER_ID`, не змінюючи JSON-модель.
+
+## 5. Як заповнювати DOC_OBJECT_LINK
+
+Я рекомендую два типи зв'язків:
+
+| SOURCE_OBJECT_ID | TARGET_OBJECT_ID | LINK_TYPE          |
+| ---------------- | ---------------- | ------------------ |
+| branch-001       | node-001         | BRANCH_ATTACHED_TO |
+| zvt-001          | branch-001       | ZVT_ON_BRANCH      |
+| zvt-002          | branch-001       | ZVT_ON_BRANCH      |
+
+У кожного запису також має бути `DOC_VERSION_ID`.
+
+При цьому рекомендую зберігати `segmentId`, `chainOrder`, `branchTap` та інші параметри розташування в `OBJECT_JSON` відповідного ZVT. Не потрібно створювати окремий зв'язок для кожного сегмента лінії.
+
+## 6. Як реалізувати збереження на API
+
+У твоєму `scheme.service.js` під час пакетного збереження:
+
+```
+async function saveZvtObjects({
+  connection,
+  docVersionId,
+  zvt = [],
+  zvtBranch = [],
+  repositories
+}) {
+  const branchIds = new Set(
+    zvtBranch.map(branch => branch.id)
+  )
+
+  for (const item of zvt) {
+    if (!branchIds.has(item.branchId)) {
+      throw new Error(
+        `ZVT ${item.id}: відсутній ZVT_BRANCH ${item.branchId}`
+      )
+    }
+  }
+
+  for (const branch of zvtBranch) {
+    await repositories.docObject.upsert(
+      connection,
+      {
+        docVersionId,
+        objectId: branch.id,
+        objectType: 'ZVT_BRANCH',
+        objectJson: JSON.stringify(branch)
+      }
+    )
+  }
+
+  for (const item of zvt) {
+    await repositories.docObject.upsert(
+      connection,
+      {
+        docVersionId,
+        objectId: item.id,
+        objectType: 'ZVT',
+        objectJson: JSON.stringify(item)
+      }
+    )
+
+    await repositories.docObjectLink.upsert(
+      connection,
+      {
+        docVersionId,
+        sourceObjectId: item.id,
+        targetObjectId: item.branchId,
+        linkType: 'ZVT_ON_BRANCH'
+      }
+    )
+  }
+}
+```
+
+Це приклад сервісної логіки. Методи `upsert` потрібно адаптувати до фактичного API твоїх repository.
+
+У цьому фрагменті ще не показано збереження зв'язку `ZVT_BRANCH → NODE/EDGE`, атрибутів і видалення старих записів — їх потрібно включити в повний batch-save.
+
+Важливо: перевірка `branchIds` працює, якщо запит містить повний стан `zvtBranch`. Якщо API отримує лише змінені елементи, треба перевіряти наявність branch також у БД.
+
+## 7. Як відновлювати ZVT при відкритті схеми
+
+Я б не відновлював геометрію ZVT виключно з SQL-зв'язків. Твоя логіка розміщення досить складна: `elbow`, `chainOrder`, `branchTap`, `symbolSide`, зміщення вздовж branch.
+
+Тому:
+
+1. API отримує всі `DOC_OBJECT` типів `ZVT_BRANCH` і `ZVT`.
+2. Відновлює їхні повні структури з `OBJECT_JSON`.
+3. Перевіряє відповідність зв'язків у `DOC_OBJECT_LINK`.
+4. Передає масиви в Zustand.
+5. Konva використовує вже наявні функції побудови та позиціонування.
+
+Якщо ти відкриваєш повний snapshot, він може бути основним джерелом стану редактора, а індексовані таблиці — джерелом для пошуку, перевірки зв'язків та інтеграцій. Головне, щоб snapshot і таблиці записувалися однією транзакцією.
+
+## 8. Що важливо передбачити додатково
+
+Є три правила, які я б заклав одразу.
+
+Перше — видалення branch. Якщо користувач видалив `ZVT_BRANCH`, усі його ZVT мають бути прибрані з Zustand і під час наступного збереження — з індексованих таблиць. Не варто покладатися лише на каскадне видалення в Oracle.
+
+Друге — версійність. `ZVT`, `ZVT_BRANCH` та їхні зв'язки завжди належать одній `DOC_VERSION`. У новій DRAFT-версії вони можуть мати ті самі логічні `OBJECT_ID`, але окремі записи, прив'язані до нового `DOC_VERSION_ID`.
+
+Третє — цілісність зв'язків. Якщо `ZVT` посилається на неіснуючий branch або branch посилається на неіснуючий `NODE/EDGE`, API повинен відхилити збереження, а не записувати частково пошкоджену схему.
+
+Підсумок для твоєї архітектури: окрему SQL-таблицю `ZVT` створювати не потрібно. Достатньо `DOC_OBJECT` для повного JSON, `DOC_OBJECT_ATTRIBUTE` для пошукових параметрів і `DOC_OBJECT_LINK` для залежностей. Така модель збереже твою поточну структуру Zustand і дозволить надалі розширювати ZVT без постійних змін структури Oracle.
+
+Наступним кроком я б реалізував спільний `saveZvtAndBranches()` у service/repository, який записує обидва типи об'єктів, їхні атрибути та зв'язки в межах транзакції збереження схеми.
