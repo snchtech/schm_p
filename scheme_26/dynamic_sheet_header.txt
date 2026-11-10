@@ -1,0 +1,159 @@
+ДИНАМІЧНА ШАПКА АРКУША — NEXT.JS + KONVA + ZUSTAND + ORACLE 21
+==============================================================
+
+1. ПРИНЦИП
+HEADER_COLUMNS у paperConstants.js залишити тільки як DEFAULT_HEADER_COLUMNS.
+Поточну конфігурацію зберігати в Zustand sheetConfig.header.columns.
+Поля з джерелом scheme/album відображають актуальні значення з метаданих;
+custom поля зберігають власне value. Видалення колонки не видаляє метадані.
+
+2. paperConstants.js
+export const HEADER_HEIGHT = 36;
+export const HEADER_LABEL_HEIGHT = 16;
+export const HEADER_VALUE_HEIGHT = HEADER_HEIGHT - HEADER_LABEL_HEIGHT;
+export const DEFAULT_HEADER_COLUMNS = [
+  { id: 'albumCode', label: 'Шифр альбому', width: 180, source: 'album', field: 'albumCode' },
+  { id: 'unit', label: 'Unit', width: 120, source: 'album', field: 'unit' },
+  { id: 'system', label: 'Система', width: 140, source: 'custom', value: '' },
+  { id: 'title', label: 'Назва схеми', width: 320, source: 'scheme', field: 'name' },
+  { id: 'sheetNumber', label: 'Аркуш', width: 80, source: 'scheme', field: 'sheetNumber' },
+];
+// Не експортувати HEADER_TOTAL_WIDTH як константу для поточної шапки.
+
+3. Zustand store (додати до наявного store, не створювати другий незалежний)
+import { DEFAULT_HEADER_COLUMNS } from '@/lib/paper/paperConstants';
+const initialHeader = () => DEFAULT_HEADER_COLUMNS.map(col => ({ ...col }));
+// Всередині create((set,get)=>({...})):
+sheetConfig: { header: { columns: initialHeader() } },
+setHeaderColumns: (columns) => set(state => ({
+  sheetConfig: { ...state.sheetConfig, header: { ...state.sheetConfig.header, columns } }
+})),
+updateHeaderColumn: (id, patch) => set(state => ({
+  sheetConfig: { ...state.sheetConfig, header: { ...state.sheetConfig.header,
+    columns: state.sheetConfig.header.columns.map(c => c.id === id ? { ...c, ...patch } : c) } }
+})),
+addHeaderColumn: () => set(state => ({
+  sheetConfig: { ...state.sheetConfig, header: { ...state.sheetConfig.header,
+    columns: [...state.sheetConfig.header.columns, {
+      id: crypto.randomUUID(), label: 'Нове поле', width: 140, source: 'custom', value: ''
+    }] } }
+})),
+removeHeaderColumn: (id) => set(state => ({
+  sheetConfig: { ...state.sheetConfig, header: { ...state.sheetConfig.header,
+    columns: state.sheetConfig.header.columns.filter(c => c.id !== id) } }
+})),
+
+4. РЕЗОЛВЕР ЗНАЧЕНЬ (lib/paper/resolveHeaderValue.js)
+export function resolveHeaderValue(column, schemeInfo = {}, albumInfo = {}) {
+  if (column.source === 'custom') return String(column.value ?? '');
+  const sources = { scheme: schemeInfo, album: albumInfo };
+  const data = sources[column.source];
+  if (!data || !column.field || !Object.prototype.hasOwnProperty.call(data, column.field)) return '';
+  return String(data[column.field] ?? '');
+}
+
+5. PaperLayer.jsx — РЕНДЕР (імпорти Rect, Line, Text, Group із react-konva)
+import { HEADER_LABEL_HEIGHT } from '@/lib/paper/paperConstants';
+import { resolveHeaderValue } from '@/lib/paper/resolveHeaderValue';
+// columns = sheetConfig.header.columns; schemeInfo, albumInfo зі store.
+// headerArea.x/y розраховувати як раніше; height=HEADER_HEIGHT.
+const columns = sheetConfig?.header?.columns ?? [];
+const totalWidth = columns.reduce((sum, c) => sum + Number(c.width || 0), 0);
+// Перевіряти доступний простір: totalWidth <= headerArea.width.
+// Не використовувати headerArea.width для малювання додаткової комірки.
+<Group>
+  {(() => {
+    let offsetX = headerArea.x;
+    return columns.map(column => {
+      const x = offsetX;
+      const width = Number(column.width || 0);
+      offsetX += width;
+      return (
+        <Group key={column.id}>
+          <Rect x={x} y={headerArea.y} width={width} height={headerArea.height} stroke="black" strokeWidth={1} />
+          <Line points={[x, headerArea.y + HEADER_LABEL_HEIGHT, x + width, headerArea.y + HEADER_LABEL_HEIGHT]} stroke="black" strokeWidth={1} />
+          <Text x={x + 4} y={headerArea.y} width={Math.max(0,width-8)} height={HEADER_LABEL_HEIGHT}
+            text={column.label} fontFamily="Roboto Condensed" fontSize={10} fontStyle="bold" align="center" verticalAlign="middle" fill="black" />
+          <Text x={x + 4} y={headerArea.y + HEADER_LABEL_HEIGHT} width={Math.max(0,width-8)}
+            height={headerArea.height - HEADER_LABEL_HEIGHT}
+            text={resolveHeaderValue(column, schemeInfo, albumInfo)}
+            fontFamily="Roboto Condensed" fontSize={11} align="center" verticalAlign="middle" fill="black" />
+        </Group>
+      );
+    });
+  })()}
+</Group>
+// Ніякої залишкової колонки. Зовнішній Rect шириною headerArea.width не малювати.
+// За потреби обводка: width={totalWidth}, а не headerArea.width.
+
+6. HeaderEditor.jsx — МІНІМАЛЬНИЙ MUI РЕДАКТОР
+'use client';
+import React from 'react';
+import { Box, Button, IconButton, Stack, TextField, Typography, MenuItem } from '@mui/material';
+import { useSchemeStore } from '@/stores/useSchemeStore'; // адаптувати шлях
+export default function HeaderEditor() {
+  const columns = useSchemeStore(s => s.sheetConfig.header.columns);
+  const setColumns = useSchemeStore(s => s.setHeaderColumns);
+  const update = useSchemeStore(s => s.updateHeaderColumn);
+  const add = useSchemeStore(s => s.addHeaderColumn);
+  const remove = useSchemeStore(s => s.removeHeaderColumn);
+  const move = (index, direction) => {
+    const target = index + direction;
+    if (target < 0 || target >= columns.length) return;
+    const next = [...columns];
+    [next[index], next[target]] = [next[target], next[index]];
+    setColumns(next);
+  };
+  return <Stack spacing={2}>
+    <Typography variant="h6">Шапка аркуша</Typography>
+    {columns.map((c, i) => <Box key={c.id} sx={{ p: 1.5, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+      <Stack direction="row" spacing={1} alignItems="center">
+        <TextField size="small" label="Заголовок" value={c.label} onChange={e => update(c.id, { label: e.target.value })} fullWidth />
+        <IconButton disabled={i === 0} onClick={() => move(i, -1)}>↑</IconButton>
+        <IconButton disabled={i === columns.length - 1} onClick={() => move(i, 1)}>↓</IconButton>
+        <IconButton color="error" onClick={() => remove(c.id)}>×</IconButton>
+      </Stack>
+      <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+        <TextField size="small" label="Ширина" type="number" value={c.width}
+          onChange={e => update(c.id, { width: Math.max(60, Math.min(500, Number(e.target.value) || 60)) })} />
+        <TextField size="small" select label="Джерело" value={c.source} onChange={e => update(c.id, { source: e.target.value, field: e.target.value === 'custom' ? undefined : c.field })}>
+          <MenuItem value="custom">Власне</MenuItem><MenuItem value="scheme">Схема</MenuItem><MenuItem value="album">Альбом</MenuItem>
+        </TextField>
+      </Stack>
+      {c.source === 'custom' ? <TextField fullWidth size="small" sx={{ mt: 1 }} label="Значення"
+        value={c.value ?? ''} onChange={e => update(c.id, { value: e.target.value })} /> :
+        <TextField fullWidth size="small" sx={{ mt: 1 }} select label="Поле" value={c.field ?? ''}
+          onChange={e => update(c.id, { field: e.target.value })}>
+          {(c.source === 'scheme' ? ['name','sheetNumber','description','format'] : ['albumCode','unit','department','name']).map(field =>
+            <MenuItem key={field} value={field}>{field}</MenuItem>)}
+        </TextField>}
+    </Box>)}
+    <Button variant="outlined" onClick={add}>Додати поле</Button>
+  </Stack>;
+}
+// Для production: додати індикатор незбережених змін, скасування, повідомлення про помилки,
+// перевірку унікальності id та максимального сумарного розміру колонок.
+
+7. ЗБЕРЕЖЕННЯ В ORACLE
+Варіант: колонка HEADER_CONFIG CLOB CHECK (HEADER_CONFIG IS JSON) у таблиці
+налаштувань сторінки/версії (використати наявну PAGES, якщо її структура підходить).
+JSON: { "columns": [ { "id": "albumCode", "label": "Шифр альбому", "width": 180,
+  "source": "album", "field": "albumCode" } ] }
+Не записувати значення системних полів у JSON шапки: вони беруться зі схеми/альбому.
+У Node.js repository зберігати JSON.stringify(sheetConfig.header) як CLOB у транзакції
+разом з метаданими схеми та snapshot. Використовувати bind-параметри Oracle.
+API: GET /api/schemes/:id (повертає schemeInfo, albumInfo, sheetConfig);
+PATCH /api/schemes/:id/sheet-config (валідація, авторизація, оновлення).
+Якщо шапка має версіонуватись, прив'язати конфігурацію до doc_version_id, а не тільки scheme_id.
+
+8. ПЕРЕВІРКИ
+- Сумарна ширина <= доступної ширини аркуша; при перевищенні блокувати збереження
+  або запропонувати зменшити ширини (не обрізати мовчки).
+- Унікальні id, source лише custom/scheme/album, дозволені field з whitelist.
+- Порожня шапка допустима лише якщо це дозволено вимогами.
+- Відділ/Unit не редагувати в SchemeInfoCard: вони надходять з альбому.
+- Для іншого альбому перевіряти доступ на API.
+- Відновлювати DEFAULT_HEADER_COLUMNS тільки для старих схем без конфігурації,
+  не коли користувач навмисно видалив усі колонки.
+- Якщо налаштування шапки зберігаються окремим PATCH, синхронізувати їх із
+  загальним збереженням snapshot і не перезаписувати старою копією.

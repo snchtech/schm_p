@@ -1,0 +1,310 @@
+ALBUM PICKER — NEXT.JS + MUI + ZUSTAND + EXPRESS + ORACLE 21
+==========================================================
+
+Мета: серверний інтерактивний пошук альбомів картками в Sidebar SchemeInfoCard.
+Приклади — JavaScript, не TypeScript. Назви таблиць і колонок SQL адаптувати до реальної схеми БД.
+
+1. КОНТРАКТ API
+GET /api/albums/search?q=тех&departmentId=12&page=1&pageSize=15
+Response: {items:[{id, name, code, departmentId, departmentName, unitId, unitName}], total, page, pageSize}
+GET /api/albums/departments
+Response: {items:[{id,name}]}; тільки дозволені користувачу підрозділи.
+PATCH /api/schemes/:schemeId/info
+Body: {albumId, name, description, sheetNumber, format, expectedVersion}
+Server returns canonical schemeInfo with albumCode, departmentName, unitName.
+
+ВАЖЛИВО: API має застосовувати ACL до кожного пошуку; departmentId з браузера — лише додатковий фільтр, не доказ доступу. Переміщення схеми між альбомами — окрема перевірка прав і сумісності типу схеми.
+
+2. src/features/album-picker/api/albumApi.js
+----------------------------------------------------------
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
+
+async function getJson(url, { signal, token } = {}) {
+  const response = await fetch(`${API_BASE}${url}`, {
+    signal,
+    credentials: 'include',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+export function searchAlbums({ query = '', departmentId = '', page = 1, pageSize = 15, signal, token }) {
+  const params = new URLSearchParams({ q: query, page: String(page), pageSize: String(pageSize) });
+  if (departmentId) params.set('departmentId', String(departmentId));
+  return getJson(`/api/albums/search?${params}`, { signal, token });
+}
+
+export function getAlbumDepartments({ signal, token } = {}) {
+  return getJson('/api/albums/departments', { signal, token });
+}
+
+3. src/features/album-picker/ui/AlbumPicker.jsx
+----------------------------------------------------------
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import {
+  Box, Button, Card, CardActionArea, Chip, CircularProgress,
+  Collapse, FormControl, InputLabel, MenuItem, Select,
+  Stack, TextField, Typography, Alert, InputAdornment,
+} from '@mui/material';
+import SearchIcon from '@mui/icons-material/Search';
+import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined';
+import CheckCircleIcon from '@mui/icons-material/CheckCircle';
+import { searchAlbums, getAlbumDepartments } from '../api/albumApi';
+
+export default function AlbumPicker({ value, onChange, disabled = false, token }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [departmentId, setDepartmentId] = useState('');
+  const [departments, setDepartments] = useState([]);
+  const [items, setItems] = useState([]);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    getAlbumDepartments({ signal: controller.signal, token })
+      .then(data => setDepartments(data.items || []))
+      .catch(error => { if (error.name !== 'AbortError') setError(error.message); });
+    return () => controller.abort();
+  }, [open, token]);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setLoading(true);
+    setError('');
+    searchAlbums({ query: debouncedQuery, departmentId, page, pageSize: 15, signal: controller.signal, token })
+      .then(data => {
+        setItems(data.items || []);
+        setTotal(data.total || 0);
+      })
+      .catch(error => { if (error.name !== 'AbortError') setError(error.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [open, debouncedQuery, departmentId, page, token, reloadKey]);
+
+  const updateQuery = next => { setQuery(next); setPage(1); };
+  const updateDepartment = next => { setDepartmentId(next); setPage(1); };
+
+  return (
+    <Box>
+      <Typography variant="subtitle2" sx={{ mb: 1 }}>Альбом</Typography>
+      <Card variant="outlined" sx={{ borderRadius: 2, mb: 1 }}>
+        <CardActionArea disabled={disabled} onClick={() => setOpen(x => !x)} sx={{ p: 1.5 }}>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <FolderOutlinedIcon color="action" />
+            <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Typography variant="body2" fontWeight={600} noWrap>{value?.name || 'Вибрати альбом'}</Typography>
+              {value && <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ mt: 1 }}>
+                <Chip size="small" label={value.code || 'Без шифру'} />
+                <Chip size="small" label={value.departmentName || 'Без відділу'} />
+                <Chip size="small" label={value.unitName || 'Без Unit'} />
+              </Stack>}
+            </Box>
+          </Stack>
+        </CardActionArea>
+      </Card>
+      <Collapse in={open} unmountOnExit>
+        <Stack spacing={1.5} sx={{ p: 1.5, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+          <TextField
+            size="small" fullWidth placeholder="Назва, шифр, відділ, Unit"
+            value={query} onChange={e => updateQuery(e.target.value)}
+            InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon fontSize="small" /></InputAdornment> }}
+          />
+          <FormControl fullWidth size="small">
+            <InputLabel id="album-department-label">Підрозділ</InputLabel>
+            <Select labelId="album-department-label" label="Підрозділ" value={departmentId}
+              onChange={e => updateDepartment(e.target.value)}>
+              <MenuItem value="">Усі доступні</MenuItem>
+              {departments.map(dep => <MenuItem key={dep.id} value={String(dep.id)}>{dep.name}</MenuItem>)}
+            </Select>
+          </FormControl>
+          {error && <Alert severity="error" action={<Button size="small" onClick={() => setReloadKey(x => x + 1)}>Повторити</Button>}>{error}</Alert>}
+          <Typography variant="caption" color="text.secondary">Знайдено: {total}</Typography>
+          <Box sx={{ maxHeight: 330, overflowY: 'auto' }}>
+            <Stack spacing={1}>
+              {items.map(album => {
+                const selected = String(value?.id) === String(album.id);
+                return <Card key={album.id} variant="outlined" sx={{ borderRadius: 2, borderColor: selected ? 'primary.main' : 'divider', bgcolor: selected ? 'action.selected' : 'background.paper' }}>
+                  <CardActionArea onClick={() => { onChange(album); setOpen(false); }} sx={{ p: 1.5 }}>
+                    <Stack direction="row" alignItems="flex-start" spacing={1}>
+                      <FolderOutlinedIcon color="action" fontSize="small" />
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2" fontWeight={600}>{album.name}</Typography>
+                        <Stack direction="row" flexWrap="wrap" gap={0.5} sx={{ mt: 1 }}>
+                          <Chip size="small" label={album.code || 'Без шифру'} />
+                          <Chip size="small" variant="outlined" label={album.departmentName || 'Без відділу'} />
+                          <Chip size="small" variant="outlined" label={album.unitName || 'Без Unit'} />
+                        </Stack>
+                      </Box>
+                      {selected && <CheckCircleIcon color="primary" fontSize="small" />}
+                    </Stack>
+                  </CardActionArea>
+                </Card>;
+              })}
+              {!loading && !error && items.length === 0 && <Typography color="text.secondary" variant="body2">Альбомів не знайдено</Typography>}
+            </Stack>
+          </Box>
+          {loading && <Stack alignItems="center"><CircularProgress size={22} /></Stack>}
+          <Stack direction="row" justifyContent="space-between" alignItems="center">
+            <Button size="small" disabled={loading || page <= 1} onClick={() => setPage(p => p - 1)}>Назад</Button>
+            <Typography variant="caption">Сторінка {page}</Typography>
+            <Button size="small" disabled={loading || page * 15 >= total} onClick={() => setPage(p => p + 1)}>Далі</Button>
+          </Stack>
+        </Stack>
+      </Collapse>
+    </Box>
+  );
+}
+
+4. ІНТЕГРАЦІЯ В SchemeInfoCard.jsx
+----------------------------------------------------------
+// Важливо: не записувати зміну альбому в глобальний store до натискання «Зберегти».
+// Підтримуйте локальний draft, який можна скасувати.
+import React, { useEffect, useState } from 'react';
+import { Stack, TextField, Button, MenuItem, Alert } from '@mui/material';
+import AlbumPicker from '@/features/album-picker/ui/AlbumPicker';
+
+export default function SchemeInfoCard({ schemeInfo, onSave, token, canEdit }) {
+  const [draft, setDraft] = useState(schemeInfo);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => setDraft(schemeInfo), [schemeInfo]);
+  if (!draft) return null;
+  const setField = (key, value) => setDraft(prev => ({ ...prev, [key]: value }));
+  async function save() {
+    setSaving(true); setError('');
+    try { await onSave(draft); }
+    catch (e) { setError(e.message || 'Помилка збереження'); }
+    finally { setSaving(false); }
+  }
+  return <Stack spacing={2}>
+    <AlbumPicker value={draft.album} onChange={album => setDraft(prev => ({ ...prev, albumId: album.id, album }))} disabled={!canEdit} token={token} />
+    <TextField label="Назва схеми" size="small" value={draft.name || ''} onChange={e => setField('name', e.target.value)} disabled={!canEdit} />
+    <TextField label="Опис" size="small" multiline minRows={2} value={draft.description || ''} onChange={e => setField('description', e.target.value)} disabled={!canEdit} />
+    <TextField label="Номер аркуша" size="small" value={draft.sheetNumber || ''} onChange={e => setField('sheetNumber', e.target.value)} disabled={!canEdit} />
+    <TextField select label="Формат" size="small" value={draft.format || 'A3'} onChange={e => setField('format', e.target.value)} disabled={!canEdit}>
+      {['A4', 'A3', 'A2', 'A1', 'A0'].map(f => <MenuItem key={f} value={f}>{f}</MenuItem>)}
+    </TextField>
+    <TextField label="Відділ (з альбому)" size="small" value={draft.album?.departmentName || ''} disabled />
+    <TextField label="Unit (з альбому)" size="small" value={draft.album?.unitName || ''} disabled />
+    {error && <Alert severity="error">{error}</Alert>}
+    {canEdit && <Button variant="contained" onClick={save} disabled={saving || !draft.albumId}>{saving ? 'Збереження...' : 'Зберегти'}</Button>}
+  </Stack>;
+}
+
+5. EXPRESS ROUTES / CONTROLLER / SERVICE / REPOSITORY
+----------------------------------------------------------
+// routes/albums.js
+import { Router } from 'express';
+import * as controller from '../controllers/albumsController.js';
+import { requireAuth } from '../middleware/auth.js';
+const router = Router();
+router.get('/search', requireAuth, controller.search);
+router.get('/departments', requireAuth, controller.departments);
+export default router;
+
+// controllers/albumsController.js
+import * as service from '../services/albumsService.js';
+export async function search(req, res, next) {
+  try {
+    const result = await service.searchAlbums({
+      userId: req.user.id,
+      query: String(req.query.q || '').slice(0, 120),
+      departmentId: req.query.departmentId || null,
+      page: req.query.page,
+      pageSize: req.query.pageSize,
+    });
+    res.json(result);
+  } catch (error) { next(error); }
+}
+export async function departments(req, res, next) {
+  try { res.json({ items: await service.getDepartments(req.user.id) }); }
+  catch (error) { next(error); }
+}
+
+// services/albumsService.js
+import * as repo from '../repositories/albumsRepository.js';
+export async function searchAlbums({ userId, query, departmentId, page, pageSize }) {
+  const safePage = Math.max(1, Math.min(100000, Number(page) || 1));
+  const safeSize = Math.max(1, Math.min(30, Number(pageSize) || 15));
+  if (departmentId && !/^\d+$/.test(String(departmentId))) {
+    const error = new Error('Некоректний departmentId'); error.status = 400; throw error;
+  }
+  return repo.search({ userId, query, departmentId, offset: (safePage - 1) * safeSize, page: safePage, pageSize: safeSize });
+}
+export const getDepartments = userId => repo.getDepartments(userId);
+
+// repositories/albumsRepository.js — ПСЕВДОSQL, ЗАМІНИТИ назви таблиць під вашу схему
+// DBManager повинен повертати connection / execute із bind-параметрами.
+// ACL потрібен і для списку альбомів, і для зміни albumId схеми.
+// Oracle приклад:
+/*
+SELECT a.id, a.name, a.code,
+       d.id department_id, d.name department_name,
+       u.id unit_id, u.name unit_name
+FROM albums a
+JOIN departments d ON d.id = a.department_id
+LEFT JOIN units u ON u.id = a.unit_id
+WHERE EXISTS (
+  SELECT 1 FROM user_departments ud
+  WHERE ud.user_id = :user_id AND ud.department_id = a.department_id
+)
+AND (:department_id IS NULL OR a.department_id = :department_id)
+AND (
+  :q IS NULL OR
+  INSTR(LOWER(a.name), LOWER(:q)) > 0 OR
+  INSTR(LOWER(a.code), LOWER(:q)) > 0 OR
+  INSTR(LOWER(d.name), LOWER(:q)) > 0 OR
+  INSTR(LOWER(u.name), LOWER(:q)) > 0
+)
+ORDER BY a.name, a.id
+OFFSET :offset ROWS FETCH NEXT :page_size ROWS ONLY
+*/
+// Примітка: ця умова EXISTS — лише приклад. Якщо роль дозволяє переглядати всі
+// підрозділи, ACL має враховувати це. Для редагування використовуйте окремий дозвіл.
+// Для total застосуйте окремий SELECT COUNT(*) з тими самими фільтрами.
+// Усі bind values передавати як параметри, не конкатенувати у SQL.
+
+6. ЗБЕРЕЖЕННЯ SCHEME INFO
+----------------------------------------------------------
+// На натисканні Зберегти:
+// 1. Перевірити JWT/session + право редагування поточної схеми.
+// 2. Перевірити, що користувач може прив'язати схему до target albumId.
+// 3. Перевірити сумісність типу схеми і цільового альбому.
+// 4. У транзакції оновити метадані схеми, album_id, version/updated_at.
+// 5. Повернути canonical schemeInfo із JOIN album/department/unit.
+// 6. Після успіху встановити canonical schemeInfo в Zustand.
+// 7. Konva PaperLayer бере значення через selectors: albumCode, unit, title, sheetNumber.
+// 8. На помилці не змінювати глобальний Zustand; залишити draft для повтору.
+// 9. Якщо схема має draft/stable, визначити правила редагування метаданих версій;
+//    не змінювати stable без належного workflow.
+
+7. UX І НАДІЙНІСТЬ
+----------------------------------------------------------
+- 300 мс debounce і AbortController прибирають зайві/застарілі запити.
+- Не робити пошук на кожне натискання клавіші без затримки.
+- Результати по 15, максимальний pageSize 30.
+- Картки показують назву, шифр, відділ, Unit; selected має рамку і check icon.
+- Фільтр підрозділів завантажувати тільки із доступних користувачу.
+- Якщо альбом уже вибраний, показувати його вгорі навіть коли його немає на поточній сторінці пошуку.
+- Показувати loading, empty, retry, keyboard focus.
+- За потреби додати MUI Dialog на вузьких екранах, в Sidebar лишити компактний тригер.
+- Унікальний id, а не назва, — значення вибору.
+- У production замість token prop можна використовувати наявний auth store/customFetch;
+  не дублювати механізм авторизації.
+- Якщо ACL залежить від типу схеми, передавайте schemeType до сервісу як додатковий
+  фільтр, але на сервері перевіряйте його за фактичним schemeId.

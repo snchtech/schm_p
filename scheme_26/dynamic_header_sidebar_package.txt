@@ -1,0 +1,498 @@
+ПОВНИЙ ПАКЕТ: ДИНАМІЧНА ШАПКА АРКУША У SIDEBAR
+Next.js + React + MUI + Zustand + react-konva + Node/Express + Oracle 21
+JavaScript (без TypeScript)
+
+ПРИЗНАЧЕННЯ
+- У боковій панелі користувач змінює склад, порядок, заголовки та ширину колонок.
+- Поля scheme/album автоматично беруть значення з інформаційної картки/альбому.
+- custom-поля мають власне значення.
+- Зміни показуються в Konva відразу, але в БД записуються кнопкою «Зберегти».
+- Видалення колонки НЕ видаляє дані схеми.
+- Шапка закінчується після останньої колонки, без залишкової комірки.
+
+ЗАЛЕЖНОСТІ
+npm install zustand @mui/material @mui/icons-material @emotion/react @emotion/styled react-konva konva
+
+СТРУКТУРА ФАЙЛІВ
+src/lib/paper/paperConstants.js
+src/features/sheet-header/model/useSheetHeaderStore.js
+src/features/sheet-header/lib/headerUtils.js
+src/features/sheet-header/api/headerApi.js
+src/features/sheet-header/ui/HeaderSidebar.jsx
+src/features/sheet-header/ui/HeaderColumnsEditor.jsx
+src/features/sheet-header/ui/HeaderColumnForm.jsx
+src/features/sheet-header/ui/HeaderPreview.jsx
+src/features/sheet-header/ui/SheetHeaderKonva.jsx
+server/routes/sheetHeaderRoutes.js
+server/controllers/sheetHeaderController.js
+server/services/sheetHeaderService.js
+server/repositories/sheetHeaderRepository.js
+
+============================================================
+1. src/lib/paper/paperConstants.js
+============================================================
+export const HEADER_HEIGHT = 36;
+export const HEADER_LABEL_HEIGHT = 16;
+export const HEADER_VALUE_HEIGHT = HEADER_HEIGHT - HEADER_LABEL_HEIGHT;
+export const DEFAULT_HEADER_COLUMNS = [
+  { id: 'albumCode', label: 'Шифр альбому', source: 'album', key: 'albumCode', width: 180 },
+  { id: 'unit', label: 'Unit', source: 'album', key: 'unit', width: 120 },
+  { id: 'system', label: 'Система', source: 'custom', key: null, value: '', width: 140 },
+  { id: 'title', label: 'Назва схеми', source: 'scheme', key: 'name', width: 320 },
+  { id: 'sheetNumber', label: 'Аркуш', source: 'scheme', key: 'sheetNumber', width: 80 },
+];
+export const MIN_HEADER_COLUMN_WIDTH = 60;
+export const MAX_HEADER_COLUMN_WIDTH = 600;
+
+============================================================
+2. src/features/sheet-header/lib/headerUtils.js
+============================================================
+import { DEFAULT_HEADER_COLUMNS, MIN_HEADER_COLUMN_WIDTH, MAX_HEADER_COLUMN_WIDTH } from '@/lib/paper/paperConstants';
+
+export const cloneDefaultColumns = () => DEFAULT_HEADER_COLUMNS.map((c) => ({ ...c }));
+export const getHeaderWidth = (columns) => columns.reduce((sum, c) => sum + c.width, 0);
+export const getColumnValue = (column, schemeInfo = {}, albumInfo = {}) => {
+  const source = column.source === 'scheme' ? schemeInfo : column.source === 'album' ? albumInfo : null;
+  const value = source ? source[column.key] : column.value;
+  return value == null ? '' : String(value);
+};
+export const validateColumns = (columns) => {
+  if (!Array.isArray(columns) || columns.length > 30) throw new Error('Некоректна кількість колонок (0–30)');
+  const ids = new Set();
+  for (const c of columns) {
+    if (!c || typeof c.id !== 'string' || !c.id || ids.has(c.id)) throw new Error('ID колонки має бути унікальним');
+    ids.add(c.id);
+    if (typeof c.label !== 'string' || c.label.length > 100) throw new Error('Некоректний заголовок');
+    if (!Number.isFinite(c.width) || c.width < MIN_HEADER_COLUMN_WIDTH || c.width > MAX_HEADER_COLUMN_WIDTH) throw new Error('Ширина колонки має бути 60–600');
+    if (!['scheme', 'album', 'custom'].includes(c.source)) throw new Error('Некоректне джерело даних');
+    if (c.source !== 'custom' && !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(c.key || '')) throw new Error('Некоректний ключ поля');
+    if (c.source === 'custom' && String(c.value ?? '').length > 500) throw new Error('Занадто довге значення');
+  }
+  if (getHeaderWidth(columns) > 10000) throw new Error('Загальна ширина шапки перевищує ліміт');
+  return true;
+};
+
+============================================================
+3. src/features/sheet-header/model/useSheetHeaderStore.js
+============================================================
+import { create } from 'zustand';
+import { cloneDefaultColumns, validateColumns } from '../lib/headerUtils';
+
+const clone = (arr) => arr.map((c) => ({ ...c }));
+const useSheetHeaderStore = create((set, get) => ({
+  columns: cloneDefaultColumns(),
+  savedColumns: cloneDefaultColumns(),
+  schemeInfo: {},
+  albumInfo: {},
+  loading: false,
+  saving: false,
+  dirty: false,
+  error: '',
+  selectedColumnId: null,
+  setContext: ({ schemeInfo, albumInfo }) => set((s) => ({
+    schemeInfo: schemeInfo ?? s.schemeInfo,
+    albumInfo: albumInfo ?? s.albumInfo,
+  })),
+  hydrate: (columns) => {
+    const next = columns == null ? cloneDefaultColumns() : clone(columns);
+    validateColumns(next);
+    set({ columns: next, savedColumns: clone(next), dirty: false, error: '', selectedColumnId: null });
+  },
+  setSelectedColumnId: (id) => set({ selectedColumnId: id }),
+  updateColumn: (id, patch) => set((s) => {
+    const allowed = ['label', 'width', 'value'];
+    const safePatch = Object.fromEntries(Object.entries(patch).filter(([k]) => allowed.includes(k)));
+    const columns = s.columns.map((c) => c.id === id ? { ...c, ...safePatch } : c);
+    validateColumns(columns);
+    return { columns, dirty: true, error: '' };
+  }),
+  addColumn: () => {
+    const id = `custom-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`}`;
+    set((s) => {
+      const columns = [...s.columns, { id, label: 'Нове поле', source: 'custom', key: null, value: '', width: 140 }];
+      validateColumns(columns);
+      return { columns, dirty: true, selectedColumnId: id };
+    });
+  },
+  removeColumn: (id) => set((s) => ({
+    columns: s.columns.filter((c) => c.id !== id),
+    selectedColumnId: s.selectedColumnId === id ? null : s.selectedColumnId,
+    dirty: true,
+  })),
+  moveColumn: (id, delta) => set((s) => {
+    const columns = clone(s.columns);
+    const i = columns.findIndex((c) => c.id === id);
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= columns.length) return {};
+    [columns[i], columns[j]] = [columns[j], columns[i]];
+    return { columns, dirty: true };
+  }),
+  discard: () => set((s) => ({ columns: clone(s.savedColumns), dirty: false, selectedColumnId: null, error: '' })),
+  load: async (schemeVersionId, fetcher) => {
+    set({ loading: true, error: '' });
+    try {
+      const data = await fetcher(schemeVersionId);
+      get().hydrate(data.columns ?? null);
+    } catch (e) { set({ error: e.message }); throw e; }
+    finally { set({ loading: false }); }
+  },
+  save: async (schemeVersionId, saver) => {
+    const snapshot = clone(get().columns);
+    validateColumns(snapshot);
+    set({ saving: true, error: '' });
+    try {
+      await saver(schemeVersionId, { columns: snapshot });
+      set((s) => ({ savedColumns: clone(snapshot), dirty: JSON.stringify(s.columns) !== JSON.stringify(snapshot) }));
+    } catch (e) { set({ error: e.message }); throw e; }
+    finally { set({ saving: false }); }
+  },
+}));
+export default useSheetHeaderStore;
+
+ПРИМІТКА: Якщо у проєкті вже є один централізований Zustand store, перенеси ці поля й actions у наявний slice замість створення другого store. Не дублюй schemeInfo та albumInfo: передавай їх через props або селектори центрального store.
+
+============================================================
+4. src/features/sheet-header/api/headerApi.js
+============================================================
+const api = async (url, options = {}) => {
+  const response = await fetch(url, { credentials: 'include', ...options, headers: { 'Content-Type': 'application/json', ...options.headers } });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.message || `HTTP ${response.status}`);
+  }
+  return response.json();
+};
+export const getHeaderConfig = (versionId) => api(`/api/scheme-versions/${encodeURIComponent(versionId)}/sheet-header`);
+export const saveHeaderConfig = (versionId, payload) => api(`/api/scheme-versions/${encodeURIComponent(versionId)}/sheet-header`, { method: 'PUT', body: JSON.stringify(payload) });
+// Замінити credentials на Authorization Bearer через існуючий customfetch, якщо проєкт працює з токеном.
+
+============================================================
+5. src/features/sheet-header/ui/HeaderColumnForm.jsx
+============================================================
+'use client';
+import React from 'react';
+import { Box, TextField, Typography, Slider, Alert } from '@mui/material';
+import useSheetHeaderStore from '../model/useSheetHeaderStore';
+import { getColumnValue } from '../lib/headerUtils';
+
+export default function HeaderColumnForm({ column, schemeInfo, albumInfo, disabled = false }) {
+  const updateColumn = useSheetHeaderStore((s) => s.updateColumn);
+  if (!column) return <Typography color="text.secondary">Виберіть колонку для редагування</Typography>;
+  const linked = column.source !== 'custom';
+  return <Box sx={{ display: 'grid', gap: 2 }}>
+    <Typography variant="subtitle2">Налаштування колонки</Typography>
+    <TextField size="small" label="Заголовок" value={column.label} disabled={disabled} onChange={(e) => updateColumn(column.id, { label: e.target.value })} inputProps={{ maxLength: 100 }} />
+    <TextField size="small" label="Значення" value={getColumnValue(column, schemeInfo, albumInfo)} disabled={disabled || linked} onChange={(e) => updateColumn(column.id, { value: e.target.value })} multiline minRows={1} maxRows={3} />
+    {linked && <Alert severity="info">Значення прив’язане до {column.source === 'scheme' ? 'SchemeInfoCard' : 'альбому'}. Тут можна змінювати лише заголовок і ширину.</Alert>}
+    <Typography variant="body2">Ширина: {column.width} px</Typography>
+    <Slider value={column.width} min={60} max={600} step={10} disabled={disabled} onChange={(_, value) => updateColumn(column.id, { width: value })} valueLabelDisplay="auto" />
+  </Box>;
+}
+
+============================================================
+6. src/features/sheet-header/ui/HeaderColumnsEditor.jsx
+============================================================
+'use client';
+import React from 'react';
+import { Box, Typography, IconButton, Tooltip, Button, Paper, Stack, Chip } from '@mui/material';
+import { Add, ArrowUpward, ArrowDownward, DeleteOutline, Link as LinkIcon } from '@mui/icons-material';
+import useSheetHeaderStore from '../model/useSheetHeaderStore';
+
+export default function HeaderColumnsEditor({ disabled = false }) {
+  const columns = useSheetHeaderStore((s) => s.columns);
+  const selected = useSheetHeaderStore((s) => s.selectedColumnId);
+  const select = useSheetHeaderStore((s) => s.setSelectedColumnId);
+  const add = useSheetHeaderStore((s) => s.addColumn);
+  const remove = useSheetHeaderStore((s) => s.removeColumn);
+  const move = useSheetHeaderStore((s) => s.moveColumn);
+  return <Box>
+    <Stack spacing={1}>
+      {columns.map((c, i) => <Paper key={c.id} variant="outlined" onClick={() => select(c.id)} sx={{ p: 1, cursor: 'pointer', borderColor: selected === c.id ? 'primary.main' : 'divider', bgcolor: selected === c.id ? 'action.selected' : 'transparent' }}>
+        <Stack direction="row" alignItems="center" spacing={1}>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="body2" fontWeight={600} noWrap>{c.label || 'Без назви'}</Typography>
+            <Stack direction="row" spacing={0.5} alignItems="center"><Chip size="small" label={`${c.width}px`} /><Chip size="small" icon={c.source !== 'custom' ? <LinkIcon /> : undefined} label={c.source === 'custom' ? 'Власне' : c.source} /></Stack>
+          </Box>
+          <Tooltip title="Вгору"><span><IconButton size="small" disabled={disabled || i === 0} onClick={(e) => { e.stopPropagation(); move(c.id, -1); }}><ArrowUpward fontSize="small" /></IconButton></span></Tooltip>
+          <Tooltip title="Вниз"><span><IconButton size="small" disabled={disabled || i === columns.length - 1} onClick={(e) => { e.stopPropagation(); move(c.id, 1); }}><ArrowDownward fontSize="small" /></IconButton></span></Tooltip>
+          <Tooltip title="Видалити колонку"><span><IconButton size="small" color="error" disabled={disabled} onClick={(e) => { e.stopPropagation(); remove(c.id); }}><DeleteOutline fontSize="small" /></IconButton></span></Tooltip>
+        </Stack>
+      </Paper>)}
+    </Stack>
+    <Button sx={{ mt: 1 }} fullWidth variant="outlined" startIcon={<Add />} disabled={disabled || columns.length >= 30} onClick={add}>Додати власне поле</Button>
+  </Box>;
+}
+
+============================================================
+7. src/features/sheet-header/ui/HeaderPreview.jsx
+============================================================
+'use client';
+import React from 'react';
+import { Box, Typography } from '@mui/material';
+import useSheetHeaderStore from '../model/useSheetHeaderStore';
+import { getColumnValue, getHeaderWidth } from '../lib/headerUtils';
+
+export default function HeaderPreview({ schemeInfo, albumInfo }) {
+  const columns = useSheetHeaderStore((s) => s.columns);
+  return <Box sx={{ overflowX: 'auto', pb: 1 }}>
+    <Box sx={{ display: 'flex', width: getHeaderWidth(columns), minWidth: 'max-content' }}>
+      {columns.map((c) => <Box key={c.id} sx={{ width: c.width, flexShrink: 0, border: '1px solid', borderColor: 'text.primary', ml: '-1px' }}>
+        <Box sx={{ height: 24, px: 0.5, borderBottom: '1px solid', borderColor: 'text.primary', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><Typography variant="caption" fontWeight={700} noWrap>{c.label}</Typography></Box>
+        <Box sx={{ height: 30, px: 0.5, display: 'flex', alignItems: 'center', justifyContent: 'center' }}><Typography variant="caption" noWrap>{getColumnValue(c, schemeInfo, albumInfo)}</Typography></Box>
+      </Box>)}
+    </Box>
+    {columns.length === 0 && <Typography variant="caption" color="text.secondary">Шапка порожня. Додайте колонку.</Typography>}
+  </Box>;
+}
+
+============================================================
+8. src/features/sheet-header/ui/HeaderSidebar.jsx
+============================================================
+'use client';
+import React, { useEffect, useState } from 'react';
+import { Box, Button, Divider, Typography, Alert, CircularProgress, Stack, Snackbar } from '@mui/material';
+import { Save, RestartAlt } from '@mui/icons-material';
+import useSheetHeaderStore from '../model/useSheetHeaderStore';
+import HeaderColumnsEditor from './HeaderColumnsEditor';
+import HeaderColumnForm from './HeaderColumnForm';
+import HeaderPreview from './HeaderPreview';
+import { getHeaderConfig, saveHeaderConfig } from '../api/headerApi';
+
+export default function HeaderSidebar({ schemeVersionId, schemeInfo = {}, albumInfo = {}, canEdit = false }) {
+  const columns = useSheetHeaderStore((s) => s.columns);
+  const selectedId = useSheetHeaderStore((s) => s.selectedColumnId);
+  const dirty = useSheetHeaderStore((s) => s.dirty);
+  const loading = useSheetHeaderStore((s) => s.loading);
+  const saving = useSheetHeaderStore((s) => s.saving);
+  const error = useSheetHeaderStore((s) => s.error);
+  const load = useSheetHeaderStore((s) => s.load);
+  const save = useSheetHeaderStore((s) => s.save);
+  const discard = useSheetHeaderStore((s) => s.discard);
+  const [success, setSuccess] = useState(false);
+  useEffect(() => {
+    if (!schemeVersionId) return;
+    load(schemeVersionId, getHeaderConfig).catch(() => {});
+  }, [schemeVersionId, load]);
+  const selectedColumn = columns.find((c) => c.id === selectedId);
+  const disabled = !canEdit || loading || saving;
+  const handleSave = async () => {
+    try { await save(schemeVersionId, saveHeaderConfig); setSuccess(true); }
+    catch (_) { /* Помилка вже у store */ }
+  };
+  return <Box sx={{ p: 2, height: '100%', overflowY: 'auto' }}>
+    <Typography variant="h6">Шапка аркуша</Typography>
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>Налаштування колонок графічної шапки</Typography>
+    {loading && <CircularProgress size={20} sx={{ mb: 1 }} />}
+    {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+    {!canEdit && <Alert severity="info" sx={{ mb: 2 }}>Режим перегляду: зміни недоступні</Alert>}
+    <HeaderColumnsEditor disabled={disabled} />
+    <Divider sx={{ my: 2 }} />
+    <HeaderColumnForm column={selectedColumn} schemeInfo={schemeInfo} albumInfo={albumInfo} disabled={disabled} />
+    <Divider sx={{ my: 2 }} />
+    <Typography variant="subtitle2" sx={{ mb: 1 }}>Попередній перегляд</Typography>
+    <HeaderPreview schemeInfo={schemeInfo} albumInfo={albumInfo} />
+    <Stack direction="row" spacing={1} sx={{ mt: 2 }}>
+      <Button variant="contained" fullWidth startIcon={<Save />} disabled={disabled || !dirty || !schemeVersionId} onClick={handleSave}>Зберегти</Button>
+      <Button variant="outlined" startIcon={<RestartAlt />} disabled={disabled || !dirty} onClick={discard}>Скасувати</Button>
+    </Stack>
+    <Snackbar open={success} autoHideDuration={2500} onClose={() => setSuccess(false)} message="Шапку збережено" />
+  </Box>;
+}
+
+============================================================
+9. src/features/sheet-header/ui/SheetHeaderKonva.jsx
+============================================================
+'use client';
+import React from 'react';
+import { Group, Rect, Line, Text } from 'react-konva';
+import useSheetHeaderStore from '../model/useSheetHeaderStore';
+import { HEADER_HEIGHT, HEADER_LABEL_HEIGHT } from '@/lib/paper/paperConstants';
+import { getColumnValue, getHeaderWidth } from '../lib/headerUtils';
+
+export default function SheetHeaderKonva({ headerArea, schemeInfo = {}, albumInfo = {} }) {
+  const columns = useSheetHeaderStore((s) => s.columns);
+  const width = getHeaderWidth(columns);
+  const height = headerArea.height || HEADER_HEIGHT;
+  let offset = 0;
+  return <Group x={headerArea.x} y={headerArea.y} listening={false}>
+    {columns.map((column) => {
+      const x = offset;
+      offset += column.width;
+      return <Group key={column.id}>
+        <Rect x={x} y={0} width={column.width} height={height} stroke="black" strokeWidth={1} />
+        <Line points={[x, HEADER_LABEL_HEIGHT, x + column.width, HEADER_LABEL_HEIGHT]} stroke="black" strokeWidth={1} />
+        <Text x={x + 4} y={0} width={column.width - 8} height={HEADER_LABEL_HEIGHT} text={column.label} fontFamily="Roboto Condensed" fontSize={10} fontStyle="bold" align="center" verticalAlign="middle" fill="black" />
+        <Text x={x + 4} y={HEADER_LABEL_HEIGHT} width={column.width - 8} height={Math.max(0, height - HEADER_LABEL_HEIGHT)} text={getColumnValue(column, schemeInfo, albumInfo)} fontFamily="Roboto Condensed" fontSize={11} align="center" verticalAlign="middle" fill="black" />
+      </Group>;
+    })}
+  </Group>;
+}
+// width використовується при розрахунку headerArea, а не для малювання додаткового Rect.
+
+============================================================
+10. ПІДКЛЮЧЕННЯ В ІСНУЮЧИЙ PaperLayer.jsx
+============================================================
+import SheetHeaderKonva from '@/features/sheet-header/ui/SheetHeaderKonva';
+import useSheetHeaderStore from '@/features/sheet-header/model/useSheetHeaderStore';
+import { getHeaderWidth } from '@/features/sheet-header/lib/headerUtils';
+
+// Всередині PaperLayer:
+const headerColumns = useSheetHeaderStore((s) => s.columns);
+const headerWidth = getHeaderWidth(headerColumns);
+// headerArea має обчислюватися в межах frameRect, наприклад:
+// const headerArea = { x: frameRect.x + frameRect.width - headerWidth, y: frameRect.y + frameRect.height - HEADER_HEIGHT, width: headerWidth, height: HEADER_HEIGHT };
+// Приклад правого нижнього позиціювання. Підстав фактичні відступи з поточного PaperLayer.
+// Прибрати старі HEADER FRAME і HEADER COLUMNS та вставити:
+<SheetHeaderKonva headerArea={headerArea} schemeInfo={schemeInfo} albumInfo={albumInfo} />
+// ВАЖЛИВО: якщо headerWidth більший за доступну ширину frameRect, не дозволяти збереження/показати попередження або адаптувати layout. Не малювати за межами аркуша.
+
+============================================================
+11. ВСТАВКА В ІСНУЮЧИЙ SIDEBAR
+============================================================
+import HeaderSidebar from '@/features/sheet-header/ui/HeaderSidebar';
+
+// Наприклад, у наявному MUI Tabs або Accordion:
+<HeaderSidebar
+  schemeVersionId={activeSchemeVersionId}
+  schemeInfo={schemeInfo}
+  albumInfo={selectedAlbum}
+  canEdit={mode === 'editor' && permissions.canEditScheme}
+/>
+
+// У SchemeInfoCard редагуй schemeInfo через існуючий store, а selectedAlbum завантажуй з API.
+// В PaperLayer передавай ті самі schemeInfo та albumInfo. Не створюй локальні копії значень для header.
+
+============================================================
+12. ORACLE 21: ПРИКЛАД ЗБЕРІГАННЯ (АДАПТУВАТИ ДО НАЯВНОЇ PAGES)
+============================================================
+-- Варіант для окремої таблиці; якщо PAGES вже має JSON-конфігурацію, використати її.
+CREATE TABLE DOC_SHEET_HEADER_CONFIG (
+  DOC_VERSION_ID NUMBER NOT NULL,
+  HEADER_JSON CLOB NOT NULL,
+  UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT PK_DOC_SHEET_HEADER_CONFIG PRIMARY KEY (DOC_VERSION_ID),
+  CONSTRAINT CK_DOC_SHEET_HEADER_JSON CHECK (HEADER_JSON IS JSON)
+);
+-- FK додати до реальної таблиці версій документа після уточнення її назви/PK.
+-- Якщо налаштування шапки належать конкретному аркушу, ключ має бути PAGE_ID, а не DOC_VERSION_ID.
+
+============================================================
+13. server/repositories/sheetHeaderRepository.js
+============================================================
+// db = поточний DBManager / Oracle connection. SQL виконується у repository.
+export async function findByVersion(connection, versionId) {
+  const result = await connection.execute(
+    `SELECT HEADER_JSON FROM DOC_SHEET_HEADER_CONFIG WHERE DOC_VERSION_ID = :versionId`,
+    { versionId }, { outFormat: 4002 }
+  );
+  return result.rows?.[0]?.HEADER_JSON ?? null;
+}
+export async function upsert(connection, versionId, columnsJson) {
+  await connection.execute(`
+    MERGE INTO DOC_SHEET_HEADER_CONFIG d
+    USING (SELECT :versionId AS DOC_VERSION_ID FROM dual) s
+    ON (d.DOC_VERSION_ID = s.DOC_VERSION_ID)
+    WHEN MATCHED THEN UPDATE SET d.HEADER_JSON = :jsonData, d.UPDATED_AT = SYSTIMESTAMP
+    WHEN NOT MATCHED THEN INSERT (DOC_VERSION_ID, HEADER_JSON, UPDATED_AT)
+      VALUES (:versionId, :jsonData, SYSTIMESTAMP)
+  `, { versionId, jsonData: { val: columnsJson, type: 2005 } }, { autoCommit: false });
+}
+// 4002 = oracledb.OUT_FORMAT_OBJECT; 2005 = oracledb.CLOB. У реальному коді імпортуй константи з oracledb.
+
+============================================================
+14. server/services/sheetHeaderService.js
+============================================================
+import { findByVersion, upsert } from '../repositories/sheetHeaderRepository.js';
+// Для backend створити спільну JS-версію validateColumns без alias @/.
+import { validateColumns } from '../../shared/headerValidation.js';
+
+export async function readHeader(dbManager, versionId) {
+  const connection = await dbManager.getConnection(); // адаптувати до DBManager
+  try {
+    const clob = await findByVersion(connection, versionId);
+    if (clob == null) return { columns: null }; // frontend використає дефолт
+    const raw = typeof clob === 'string' ? clob : await clobToString(clob);
+    return JSON.parse(raw);
+  } finally { await connection.close(); }
+}
+export async function writeHeader(dbManager, versionId, payload) {
+  validateColumns(payload.columns);
+  const connection = await dbManager.getConnection();
+  try {
+    await upsert(connection, versionId, JSON.stringify({ columns: payload.columns }));
+    await connection.commit();
+    return { ok: true };
+  } catch (e) { await connection.rollback(); throw e; }
+  finally { await connection.close(); }
+}
+async function clobToString(stream) {
+  let text = '';
+  for await (const chunk of stream) text += chunk;
+  return text;
+}
+// ВАЖЛИВО: перевірка доступу, прав редагування, існування версії та її draft-статусу має бути до writeHeader.
+// Рекомендовано виконувати через спільний access middleware + service guard.
+
+============================================================
+15. server/controllers/sheetHeaderController.js
+============================================================
+import { readHeader, writeHeader } from '../services/sheetHeaderService.js';
+export const createSheetHeaderController = (dbManager) => ({
+  get: async (req, res, next) => {
+    try { res.json(await readHeader(dbManager, Number(req.params.versionId))); }
+    catch (e) { next(e); }
+  },
+  put: async (req, res, next) => {
+    try { res.json(await writeHeader(dbManager, Number(req.params.versionId), req.body)); }
+    catch (e) { next(e); }
+  },
+});
+
+============================================================
+16. server/routes/sheetHeaderRoutes.js
+============================================================
+import { Router } from 'express';
+import { createSheetHeaderController } from '../controllers/sheetHeaderController.js';
+export function createSheetHeaderRoutes(dbManager, authenticate, requireSchemePermission) {
+  const router = Router();
+  const controller = createSheetHeaderController(dbManager);
+  router.get('/scheme-versions/:versionId/sheet-header', authenticate, requireSchemePermission('view'), controller.get);
+  router.put('/scheme-versions/:versionId/sheet-header', authenticate, requireSchemePermission('edit'), controller.put);
+  return router;
+}
+// requireSchemePermission має перевіряти доступ саме до versionId/album/department на сервері.
+// Додати express.json({limit:'100kb'}) і rate limiting за потреби.
+
+============================================================
+17. ВАЖЛИВІ ПРАВИЛА ІНТЕГРАЦІЇ
+============================================================
+1. Редактор шапки працює лише в режимі editor. Backend завжди повторно перевіряє права.
+2. Поля albumCode, unit, title, sheetNumber не дублюють значення в JSON — тільки source/key.
+3. Не дозволяти користувачу довільно змінювати source/key через API без whitelist дозволених ключів.
+4. Шапка прив'язана до конкретної версії схеми або page (визначити за поточною схемою БД).
+5. При перемиканні схеми скидати/перезавантажувати конфігурацію, щоб не показувати попередню.
+6. При зміні альбому перевіряти доступ і перераховувати поля album у header.
+7. При збереженні всієї схеми бажано включати sheetConfig у ту саму транзакцію, що snapshot та індексовані об'єкти; окремий PUT використовувати лише якщо є незалежне збереження.
+8. Якщо двоє редагують одну версію, додати optimistic locking (updated_at/revision).
+9. Якщо загальна ширина перевищує доступну область аркуша, показувати помилку і блокувати збереження.
+10. Перед переходом на іншу схему з dirty=true показувати підтвердження втрати незбережених змін.
+11. Відсутній запис конфігурації = дефолт; порожній масив колонок = свідомо порожня шапка.
+12. Шрифт Roboto Condensed має бути завантажений до експорту Konva у зображення/PDF.
+13. За потреби у headerArea використовувати висоту 36, а не довільну, щоб роздільник не виходив за межі.
+
+============================================================
+18. ЧЕКЛІСТ ТЕСТУВАННЯ
+============================================================
+[ ] Додати custom-колонку, задати назву/значення/ширину.
+[ ] Видалити стандартну колонку, переконатися що schemeInfo не змінено.
+[ ] Перемістити колонку вгору/вниз.
+[ ] Змінити назву схеми в SchemeInfoCard — Konva оновлюється.
+[ ] Змінити альбом — unit і albumCode оновлюються.
+[ ] Натиснути «Скасувати» — повертається остання збережена конфігурація.
+[ ] Натиснути «Зберегти», перезавантажити — конфігурація відновлюється.
+[ ] Reader не може редагувати ні в UI, ні прямим PUT.
+[ ] Два документи мають незалежні конфігурації.
+[ ] Після останньої колонки немає зайвої лінії.
+[ ] Шапка не виходить за межі frameRect.
+
+КІНЕЦЬ ПАКЕТУ
