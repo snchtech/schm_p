@@ -1,0 +1,480 @@
+ПАКЕТ ІНТЕГРАЦІЇ: SchemeInfoLayer + useCanvasStore + canvasController + PaperLayer
+Next.js / MUI / Zustand / Konva / JavaScript / Express / Oracle 21
+=====================================================================
+
+ПРИЗНАЧЕННЯ
+1. У SchemeInfoLayer показати форму властивостей схеми і пошук альбомів картками.
+2. У ЄДИНОМУ useCanvasStore зберігати schemeInfo, albumInfo, sheetConfig та обробники.
+3. У ЄДИНОМУ canvasController тримати асинхронні сценарії load/save; окремі lib-функції — лише чиста логіка.
+4. У PaperLayer рендерити динамічну шапку з актуальних даних store.
+5. Не створювати додатковий глобальний Zustand store.
+
+ВАЖЛИВО ПЕРЕД ВСТАВЛЕННЯМ
+- Це повні приклади ДОПОВНЕНЬ, а не заміна ваших файлів: реальних SchemeInfoLayer/useCanvasStore/canvasController/PaperLayer не надано.
+- Підлаштуйте імпорти, шляхи, API-обгортку та ідентифікатор схеми під репозиторій.
+- Нижче використано named exports для controller; якщо у вас class/object controller — перенесіть функції як методи.
+- Передбачається, що авторизаційний токен вже додає ваш fetchData/customfetch. НЕ створюйте другу незалежну авторизацію.
+- API-контракт наведено наприкінці; SQL таблиць навмисно не вигадуємо.
+- Зміна альбому є операцією з перевіркою ACL на сервері; відділ/unit не редагуються вручну.
+
+=====================================================================
+0. ФАЙЛИ
+=====================================================================
+src/lib/paper/paperConstants.js           (доповнити)
+src/lib/paper/headerUtils.js              (створити)
+src/lib/api/schemeInfoApi.js              (створити або перенести у ваш API client)
+src/components/.../AlbumPicker.jsx        (створити поруч із SchemeInfoLayer)
+src/components/.../SchemeInfoLayer.jsx    (доповнити)
+src/store/useCanvasStore.js               (доповнити)
+src/controllers/canvasController.js       (доповнити)
+src/components/.../PaperLayer.jsx         (замінити тільки header render)
+
+=====================================================================
+1. paperConstants.js — ЗАМІНИТИ статичний HEADER_COLUMNS на дефолт
+=====================================================================
+export const HEADER_HEIGHT = 36;
+export const HEADER_LABEL_HEIGHT = 16;
+export const HEADER_VALUE_HEIGHT = HEADER_HEIGHT - HEADER_LABEL_HEIGHT;
+export const DEFAULT_HEADER_COLUMNS = [
+  { id: 'albumCode', label: 'Шифр альбому', source: 'album', key: 'albumCode', width: 180 },
+  { id: 'unit', label: 'Unit', source: 'album', key: 'unitName', width: 120 },
+  { id: 'system', label: 'Система', source: 'custom', key: null, value: '', width: 140 },
+  { id: 'title', label: 'Назва схеми', source: 'scheme', key: 'name', width: 320 },
+  { id: 'sheetNumber', label: 'Аркуш', source: 'scheme', key: 'sheetNumber', width: 80 },
+];
+// НЕ експортуємо HEADER_TOTAL_WIDTH як константу: ширина тепер залежить від store.
+
+=====================================================================
+2. src/lib/paper/headerUtils.js — ЧИСТІ ФУНКЦІЇ
+=====================================================================
+import { DEFAULT_HEADER_COLUMNS } from './paperConstants';
+
+export const defaultHeaderColumns = () => DEFAULT_HEADER_COLUMNS.map(c => ({ ...c }));
+export const headerWidth = columns => columns.reduce((n, c) => n + Number(c.width || 0), 0);
+export const resolveHeaderValue = (column, schemeInfo, albumInfo) => {
+  const source = column.source === 'scheme' ? schemeInfo : column.source === 'album' ? albumInfo : null;
+  const v = source ? source[column.key] : column.value;
+  return v == null ? '' : String(v);
+};
+export const normalizeHeader = raw => {
+  const columns = Array.isArray(raw?.columns) ? raw.columns : defaultHeaderColumns();
+  if (columns.length > 30) throw new Error('Забагато колонок');
+  const ids = new Set();
+  const validKeys = {
+    scheme: ['name', 'sheetNumber', 'description', 'format'],
+    album: ['albumCode', 'name', 'departmentName', 'unitName'],
+  };
+  const safe = columns.map(c => {
+    if (!c || typeof c.id !== 'string' || !c.id || ids.has(c.id)) throw new Error('Неунікальний ID колонки');
+    ids.add(c.id);
+    if (!['scheme', 'album', 'custom'].includes(c.source)) throw new Error('Невідоме джерело');
+    if (c.source !== 'custom' && !validKeys[c.source].includes(c.key)) throw new Error('Недозволений ключ');
+    const width = Number(c.width);
+    if (!Number.isFinite(width) || width < 60 || width > 600) throw new Error('Ширина: 60–600');
+    if (String(c.label ?? '').length > 100) throw new Error('Завеликий заголовок');
+    if (String(c.value ?? '').length > 500) throw new Error('Завелике значення');
+    return { id: c.id, label: String(c.label ?? ''), source: c.source,
+      key: c.source === 'custom' ? null : c.key,
+      value: c.source === 'custom' ? String(c.value ?? '') : '', width };
+  });
+  if (headerWidth(safe) > 10000) throw new Error('Шапка завелика');
+  return { columns: safe };
+};
+
+=====================================================================
+3. useCanvasStore.js — ДОДАТИ У ВЖЕ НАЯВНИЙ create((set,get)=>({...}))
+=====================================================================
+// На початку файлу:
+import { defaultHeaderColumns, normalizeHeader } from '@/lib/paper/headerUtils';
+
+// Всередині об'єкта store (НЕ створюйте другий create):
+schemeInfo: {
+  id: null, albumId: null, name: '', description: '', sheetNumber: '', format: 'A3',
+  revision: null, // токен optimistic concurrency від API; необов'язковий, якщо API його не має
+},
+albumInfo: null, // {id,name,albumCode,departmentId,departmentName,unitId,unitName}
+sheetConfig: { header: { columns: defaultHeaderColumns() } },
+schemeInfoDirty: false,
+headerDirty: false,
+
+hydrateSchemeMeta: ({ schemeInfo, albumInfo, sheetConfig }) => set({
+  schemeInfo: schemeInfo ?? { id:null, albumId:null, name:'', description:'', sheetNumber:'', format:'A3', revision:null },
+  albumInfo: albumInfo ?? null,
+  sheetConfig: { header: normalizeHeader(sheetConfig?.header) },
+  schemeInfoDirty: false, headerDirty: false,
+}),
+
+// Зміни з форми є чернеткою у централізованому store; сервер — авторитет після save.
+patchSchemeInfo: patch => set(state => ({
+  schemeInfo: { ...state.schemeInfo, ...patch }, schemeInfoDirty: true,
+})),
+selectAlbumDraft: album => set(state => ({
+  schemeInfo: { ...state.schemeInfo, albumId: album?.id ?? null },
+  albumInfo: album ? { ...album } : null,
+  schemeInfoDirty: true,
+})),
+setHeaderColumns: columns => set(state => ({
+  sheetConfig: { ...state.sheetConfig, header: normalizeHeader({ columns }) },
+  headerDirty: true,
+})),
+addHeaderColumn: () => {
+  const columns = get().sheetConfig.header.columns;
+  const id = typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID() : `custom_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  get().setHeaderColumns([...columns, { id, label: 'Нове поле', source:'custom', key:null, value:'', width:140 }]);
+},
+updateHeaderColumn: (id, patch) => {
+  const columns = get().sheetConfig.header.columns.map(c => c.id === id ? { ...c, ...patch } : c);
+  get().setHeaderColumns(columns);
+},
+removeHeaderColumn: id => get().setHeaderColumns(get().sheetConfig.header.columns.filter(c => c.id !== id)),
+moveHeaderColumn: (id, direction) => {
+  const a = [...get().sheetConfig.header.columns];
+  const from = a.findIndex(c => c.id === id), to = from + direction;
+  if (from < 0 || to < 0 || to >= a.length) return;
+  [a[from], a[to]] = [a[to], a[from]];
+  get().setHeaderColumns(a);
+},
+// Після успішного save краще гідратувати канонічні дані із відповіді API.
+// Не викликайте hydrateSchemeMeta після часткового save, якщо є незбережені зміни в іншій секції.
+
+УВАГА: addHeaderColumn використовує crypto.randomUUID у браузері. Якщо у вашому
+store є свій генератор id, використайте його; id не має збігатися між колонками.
+
+=====================================================================
+4. src/lib/api/schemeInfoApi.js — МЕРЕЖЕВИЙ АДАПТЕР
+=====================================================================
+// У прикладі fetch; у проєкті підставити ваш customfetch/fetchData із токеном.
+const BASE = process.env.NEXT_PUBLIC_API_URL || '';
+async function jsonRequest(path, { method = 'GET', body, signal } = {}) {
+  const response = await fetch(`${BASE}${path}`, {
+    method, signal, credentials: 'include',
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) {
+    let detail = null;
+    try { detail = await response.json(); } catch {}
+    throw new Error(detail?.message || `HTTP ${response.status}`);
+  }
+  return response.json();
+}
+export const fetchSchemeMeta = (id, signal) => jsonRequest(`/api/schemes/${encodeURIComponent(id)}/meta`, { signal });
+export const saveSchemeMeta = (id, payload) => jsonRequest(`/api/schemes/${encodeURIComponent(id)}/meta`, { method:'PATCH', body:payload });
+export const fetchAlbums = ({ q='', departmentId='', page=1, pageSize=12, signal } = {}) => {
+  const p = new URLSearchParams({ q, page:String(page), pageSize:String(pageSize) });
+  if (departmentId) p.set('departmentId', String(departmentId));
+  return jsonRequest(`/api/albums/search?${p}`, { signal });
+};
+export const fetchAlbumDepartments = signal => jsonRequest('/api/albums/departments', { signal });
+
+=====================================================================
+5. canvasController.js — ДОДАТИ У ЦЕНТРАЛІЗОВАНИЙ CONTROLLER
+=====================================================================
+import useCanvasStore from '@/store/useCanvasStore'; // адаптувати default/named export
+import { fetchSchemeMeta, saveSchemeMeta } from '@/lib/api/schemeInfoApi';
+import { normalizeHeader } from '@/lib/paper/headerUtils';
+
+export async function loadSchemeMetadata(schemeId, { signal } = {}) {
+  const data = await fetchSchemeMeta(schemeId, signal);
+  useCanvasStore.getState().hydrateSchemeMeta({
+    schemeInfo: data.schemeInfo,
+    albumInfo: data.albumInfo,
+    sheetConfig: data.sheetConfig,
+  });
+  return data;
+}
+
+export async function saveSchemeMetadata(schemeId) {
+  const state = useCanvasStore.getState();
+  const info = state.schemeInfo;
+  if (!info.name?.trim()) throw new Error('Вкажіть назву схеми');
+  if (!info.albumId) throw new Error('Виберіть альбом');
+  if (!info.sheetNumber?.toString().trim()) throw new Error('Вкажіть номер аркуша');
+  const header = normalizeHeader(state.sheetConfig.header);
+  const payload = {
+    albumId: info.albumId, name: info.name.trim(), description: info.description ?? '',
+    sheetNumber: String(info.sheetNumber), format: info.format,
+    sheetConfig: { header }, expectedVersion: info.revision,
+  };
+  const result = await saveSchemeMeta(schemeId, payload);
+  // Після save сервер повертає канонічний стан, включно з альбомом.
+  // Захист від race: блокувати форму на час save або порівнювати локальну ревізію змін.
+  useCanvasStore.getState().hydrateSchemeMeta(result);
+  return result;
+}
+
+// Інтеграція з поточним відкриттям схеми:
+// await loadSchemeMetadata(schemeId) під час openScheme (після визначення id).
+// Якщо у вас вже є endpoint, який повертає snapshot + metadata, НЕ робіть зайвий GET:
+// викликайте hydrateSchemeMeta(response) прямо в існуючому openScheme.
+// Якщо схема зберігається єдиною транзакцією з JSON snapshot, передавайте sheetConfig
+// у ваш наявний saveScheme; не створюйте паралельний save з ризиком розсинхронізації.
+
+=====================================================================
+6. AlbumPicker.jsx — КАРТКИ, DEBOUNCE, ФІЛЬТР ВІДДІЛУ
+=====================================================================
+'use client';
+import React, { useEffect, useState } from 'react';
+import { Box, Card, CardActionArea, Chip, Stack, TextField, Typography, Select,
+  MenuItem, FormControl, InputLabel, Button, CircularProgress, Alert } from '@mui/material';
+import SearchIcon from '@mui/icons-material/Search';
+import { fetchAlbums, fetchAlbumDepartments } from '@/lib/api/schemeInfoApi';
+
+export default function AlbumPicker({ value, onChange, disabled=false }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [debounced, setDebounced] = useState('');
+  const [departmentId, setDepartmentId] = useState('');
+  const [departments, setDepartments] = useState([]);
+  const [items, setItems] = useState([]);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(query.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [query]);
+  useEffect(() => {
+    if (!open) return;
+    const ac = new AbortController();
+    fetchAlbumDepartments(ac.signal).then(d => setDepartments(d.items ?? []))
+      .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
+    return () => ac.abort();
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const ac = new AbortController();
+    setLoading(true); setError('');
+    fetchAlbums({ q:debounced, departmentId, page, signal:ac.signal })
+      .then(d => { if (!ac.signal.aborted) { setItems(d.items ?? []); setTotal(d.total ?? 0); } })
+      .catch(e => { if (e.name !== 'AbortError') setError(e.message); })
+      .finally(() => { if (!ac.signal.aborted) setLoading(false); });
+    return () => ac.abort();
+  }, [open, debounced, departmentId, page]);
+  return (
+    <Stack spacing={1.5}>
+      <Typography variant="subtitle2">Альбом</Typography>
+      <Card variant="outlined">
+        <CardActionArea disabled={disabled} onClick={() => setOpen(v => !v)} sx={{ p:1.5 }}>
+          <Typography fontWeight={600}>{value?.name || 'Вибрати альбом'}</Typography>
+          {value && <Stack direction="row" spacing={0.5} useFlexGap flexWrap="wrap" sx={{ mt:1 }}>
+            <Chip size="small" label={value.albumCode || 'Без шифру'} />
+            <Chip size="small" variant="outlined" label={value.departmentName || '—'} />
+            <Chip size="small" variant="outlined" label={value.unitName || '—'} />
+          </Stack>}
+        </CardActionArea>
+      </Card>
+      {open && !disabled && <Stack spacing={1.5}>
+        <TextField size="small" fullWidth placeholder="Назва, шифр, відділ, Unit..."
+          value={query} onChange={e => { setQuery(e.target.value); setPage(1); }}
+          InputProps={{ startAdornment: <SearchIcon sx={{ mr:1, color:'text.secondary' }} /> }} />
+        <FormControl size="small" fullWidth>
+          <InputLabel>Підрозділ</InputLabel>
+          <Select label="Підрозділ" value={departmentId} onChange={e => { setDepartmentId(e.target.value); setPage(1); }}>
+            <MenuItem value="">Усі доступні</MenuItem>
+            {departments.map(d => <MenuItem key={d.id} value={String(d.id)}>{d.name}</MenuItem>)}
+          </Select>
+        </FormControl>
+        {error && <Alert severity="error">{error}</Alert>}
+        {loading && <CircularProgress size={22} />}
+        <Box sx={{ maxHeight:300, overflowY:'auto' }}>
+          <Stack spacing={1}>
+            {items.map(a => <Card key={a.id} variant="outlined" sx={{ borderColor:value?.id===a.id?'primary.main':undefined }}>
+              <CardActionArea onClick={() => { onChange(a); setOpen(false); }} sx={{ p:1.5 }}>
+                <Typography variant="body2" fontWeight={600}>{a.name}</Typography>
+                <Stack direction="row" spacing={0.5} useFlexGap flexWrap="wrap" sx={{ mt:1 }}>
+                  <Chip size="small" color="primary" variant="outlined" label={a.albumCode || '—'} />
+                  <Chip size="small" label={a.departmentName || '—'} />
+                  <Chip size="small" label={a.unitName || '—'} />
+                </Stack>
+              </CardActionArea>
+            </Card>)}
+            {!loading && items.length===0 && <Typography color="text.secondary" variant="body2">Альбомів не знайдено</Typography>}
+          </Stack>
+        </Box>
+        <Stack direction="row" justifyContent="space-between" alignItems="center">
+          <Typography variant="caption">{total} альбомів · стор. {page}</Typography>
+          <Stack direction="row" spacing={1}>
+            <Button size="small" disabled={page===1 || loading} onClick={() => setPage(p=>p-1)}>Назад</Button>
+            <Button size="small" disabled={page*12>=total || loading} onClick={() => setPage(p=>p+1)}>Далі</Button>
+          </Stack>
+        </Stack>
+      </Stack>}
+    </Stack>
+  );
+}
+
+Примітка: цей компонент має ЛОКАЛЬНИЙ state лише для UX-пошуку.
+Вибраний альбом живе в централізованому useCanvasStore.
+
+=====================================================================
+7. SchemeInfoLayer.jsx — ФОРМА В SIDEBAR
+=====================================================================
+'use client';
+import React, { useState } from 'react';
+import { Stack, TextField, MenuItem, Button, Alert, Typography, Divider } from '@mui/material';
+import AlbumPicker from './AlbumPicker';
+import useCanvasStore from '@/store/useCanvasStore';
+import { saveSchemeMetadata } from '@/controllers/canvasController';
+
+export default function SchemeInfoLayer({ schemeId, canEdit=true }) {
+  const info = useCanvasStore(s => s.schemeInfo);
+  const album = useCanvasStore(s => s.albumInfo);
+  const dirty = useCanvasStore(s => s.schemeInfoDirty || s.headerDirty);
+  const patch = useCanvasStore(s => s.patchSchemeInfo);
+  const selectAlbum = useCanvasStore(s => s.selectAlbumDraft);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const onSave = async () => {
+    setSaving(true); setError(''); setSuccess('');
+    try { await saveSchemeMetadata(schemeId); setSuccess('Зміни збережено'); }
+    catch (e) { setError(e.message); }
+    finally { setSaving(false); }
+  };
+  return <Stack spacing={2} sx={{ p:2 }}>
+    <Typography variant="h6">Інформаційна картка схеми</Typography>
+    <AlbumPicker value={album} onChange={selectAlbum} disabled={!canEdit || saving} />
+    <TextField size="small" label="Відділ" value={album?.departmentName || ''} disabled fullWidth />
+    <TextField size="small" label="Unit" value={album?.unitName || ''} disabled fullWidth />
+    <TextField size="small" label="Назва схеми" value={info.name ?? ''}
+      onChange={e=>patch({name:e.target.value})} disabled={!canEdit || saving} fullWidth />
+    <TextField size="small" label="Опис" value={info.description ?? ''} multiline minRows={2}
+      onChange={e=>patch({description:e.target.value})} disabled={!canEdit || saving} fullWidth />
+    <TextField size="small" label="Номер аркуша" value={info.sheetNumber ?? ''}
+      onChange={e=>patch({sheetNumber:e.target.value})} disabled={!canEdit || saving} fullWidth />
+    <TextField size="small" label="Формат" select value={info.format || 'A3'}
+      onChange={e=>patch({format:e.target.value})} disabled={!canEdit || saving} fullWidth>
+      {['A4','A3','A2','A1','A0'].map(v=><MenuItem key={v} value={v}>{v}</MenuItem>)}
+    </TextField>
+    <Divider />
+    {error && <Alert severity="error">{error}</Alert>}
+    {success && <Alert severity="success">{success}</Alert>}
+    <Button variant="contained" disabled={!canEdit || saving || !dirty || !schemeId} onClick={onSave}>
+      {saving ? 'Збереження...' : 'Зберегти'}
+    </Button>
+  </Stack>;
+}
+
+Якщо SchemeInfoLayer — вже існуючий wrapper/sidebar, НЕ замінюйте його:
+вставте AlbumPicker та поля у наявну панель, а hooks/handlers перенесіть у її компонент.
+Якщо у вас окрема вкладка редагування шапки, її save має викликати ТОЙ САМИЙ controller.
+
+=====================================================================
+8. PaperLayer.jsx — ДИНАМІЧНА ШАПКА KONVA
+=====================================================================
+// Додайте імпорти:
+import { Group, Rect, Line, Text } from 'react-konva'; // лише якщо ще не імпортовано
+import useCanvasStore from '@/store/useCanvasStore';
+import { headerWidth, resolveHeaderValue } from '@/lib/paper/headerUtils';
+import { HEADER_LABEL_HEIGHT, HEADER_HEIGHT } from '@/lib/paper/paperConstants';
+
+// Усередині React-компонента PaperLayer (hooks лише на верхньому рівні):
+const columns = useCanvasStore(s => s.sheetConfig.header.columns);
+const schemeInfo = useCanvasStore(s => s.schemeInfo);
+const albumInfo = useCanvasStore(s => s.albumInfo);
+const totalWidth = headerWidth(columns);
+const visibleWidth = Math.min(totalWidth, headerArea.width); // якщо ширина обмежена
+// ВАЖЛИВО: якщо ширина більша за доступну, потрібна UX-валидація або масштабування.
+// Не обрізайте останні колонки мовчки; краще заборонити збереження з перевищенням.
+
+// Замініть лише старий блок HEADER FRAME / HEADER COLUMNS на:
+<Group listening={false}>
+  {columns.map((column, i) => {
+    const x = headerArea.x + columns.slice(0, i).reduce((n,c)=>n+c.width,0);
+    const value = resolveHeaderValue(column, schemeInfo, albumInfo);
+    return <Group key={column.id}>
+      <Rect x={x} y={headerArea.y} width={column.width} height={HEADER_HEIGHT}
+        stroke="black" strokeWidth={1} />
+      <Line points={[x,headerArea.y+HEADER_LABEL_HEIGHT,x+column.width,headerArea.y+HEADER_LABEL_HEIGHT]}
+        stroke="black" strokeWidth={1} />
+      <Text x={x+4} y={headerArea.y} width={Math.max(1,column.width-8)}
+        height={HEADER_LABEL_HEIGHT} text={column.label} align="center" verticalAlign="middle"
+        fontFamily="Roboto Condensed" fontSize={10} fontStyle="bold" fill="black" />
+      <Text x={x+4} y={headerArea.y+HEADER_LABEL_HEIGHT} width={Math.max(1,column.width-8)}
+        height={HEADER_HEIGHT-HEADER_LABEL_HEIGHT} text={value} align="center" verticalAlign="middle"
+        fontFamily="Roboto Condensed" fontSize={11} fill="black" />
+    </Group>;
+  })}
+</Group>
+
+// Видаліть старі HEADER_COLUMNS / HEADER_TOTAL_WIDTH та залишкову порожню колонку.
+// Якщо headerArea.height у вас розраховується динамічно, використайте його замість HEADER_HEIGHT
+// та обчислюйте висоту значення як headerArea.height - HEADER_LABEL_HEIGHT.
+// headerArea.width більше НЕ повинна керувати довжиною намальованої шапки.
+// Для шапки, прив'язаної до правого краю, x = frameRight - totalWidth (а не headerArea.x).
+// Для центрування чи правого вирівнювання перерахуйте x після зміни складу колонок.
+
+=====================================================================
+9. ПІДКЛЮЧЕННЯ ДИНАМІЧНОГО РЕДАКТОРА КОЛОНОК ДО ЦЬОГО STORE
+=====================================================================
+// Приклад обробників у вже наявній вкладці HeaderEditor sidebar:
+const columns = useCanvasStore(s => s.sheetConfig.header.columns);
+const add = useCanvasStore(s => s.addHeaderColumn);
+const update = useCanvasStore(s => s.updateHeaderColumn);
+const remove = useCanvasStore(s => s.removeHeaderColumn);
+const move = useCanvasStore(s => s.moveHeaderColumn);
+// <Button onClick={add}>Додати поле</Button>
+// <TextField value={col.label} onChange={e=>update(col.id,{label:e.target.value})} />
+// <TextField type="number" value={col.width} onChange={e=>update(col.id,{width:Number(e.target.value)})} />
+// <Button onClick={()=>move(col.id,-1)}>Вгору</Button>
+// <Button onClick={()=>move(col.id,1)}>Вниз</Button>
+// <Button onClick={()=>remove(col.id)}>Видалити</Button>
+// Для custom: <TextField value={col.value} onChange={e=>update(col.id,{value:e.target.value})} />
+// Для scheme/album значення тільки read-only, зміна — через SchemeInfoLayer.
+// Для джерела scheme/album надавайте select лише із whitelist ключів у headerUtils.
+// ВАЖЛИВО: поточна normalizeHeader валідує ширину на кожному вводі; для TextField
+// ширини тримайте локальний рядок і commit onBlur (інакше очищення поля спричинить error).
+
+=====================================================================
+10. API / ORACLE — МІНІМАЛЬНИЙ КОНТРАКТ
+=====================================================================
+GET /api/albums/search?q=&departmentId=&page=1&pageSize=12
+  -> { items:[{id,name,albumCode,departmentId,departmentName,unitId,unitName}], total }
+GET /api/albums/departments
+  -> { items:[{id,name}] } (тільки доступні користувачу)
+GET /api/schemes/:id/meta
+  -> { schemeInfo:{id,albumId,name,description,sheetNumber,format,revision},
+       albumInfo:{id,name,albumCode,departmentId,departmentName,unitId,unitName},
+       sheetConfig:{header:{columns:[...]}} }
+PATCH /api/schemes/:id/meta
+  <- {albumId,name,description,sheetNumber,format,sheetConfig,expectedVersion}
+  -> канонічна відповідь, як у GET.
+
+На сервері route -> controller -> service -> repository:
+- middleware: перевірити токен, роль editor, права на поточну схему та цільовий альбом;
+- service: перевірити format, sheetNumber, name, albumId, структуру header.columns,
+  допустимість переведення схеми в інший альбом;
+- repository: в Oracle-транзакції оновити metadata + album link + JSON sheetConfig;
+- revision/updated_at: перевірити optimistic concurrency, повернути 409 при конфлікті;
+- search: параметризований SQL, ACL-фільтр обов'язковий, індекси на department_id,
+  album_code, нормалізоване поле пошуку; pagination через OFFSET/FETCH;
+- department/unit зчитувати з вибраного альбому, не приймати як довірені значення з UI.
+
+УВАГА ДО ВЕРСІЙ: якщо у вас draft/stable, змінюйте метадані саме редагованої draft-версії,
+не переписуйте stable без затвердження. Якщо sheetConfig зберігається в PAGES,
+не створюйте другу таблицю без потреби. Якщо єдиний snapshot save є головним механізмом,
+зберігайте header config у тій самій транзакції, що і snapshot та індексовані об'єкти.
+
+=====================================================================
+11. ПОСЛІДОВНІСТЬ ВПРОВАДЖЕННЯ / ПЕРЕВІРКА
+=====================================================================
+1. Додати defaultHeaderColumns та headerUtils.
+2. Розширити useCanvasStore; переконатися, що hydrate не стирає nodes/edges.
+3. Додати API adapter; інтегрувати в наявний canvasController.
+4. Додати AlbumPicker в SchemeInfoLayer, перевірити пошук, фільтр, пагінацію.
+5. Під'єднати PaperLayer до store; змінити назву/номер/альбом -> шапка оновлюється.
+6. Під'єднати редактор колонок до того самого store.
+7. Перевірити save, reload, права reader/editor, 403/409, draft/stable.
+8. Перевірити крайні випадки: 0 колонок, вузька колонка, дуже довга назва,
+   альбом без Unit, переміщення між підрозділами, невалідний формат.
+
+ВАЖЛИВЕ ЗАУВАЖЕННЯ ПРО СКАСУВАННЯ
+Цей базовий приклад редагує draft безпосередньо в store. Для кнопки «Скасувати»
+потрібно окремо зберігати lastSavedMeta (або перевантажувати GET) і відновлювати
+тільки метадані, не чіпаючи інші графічні об'єкти canvas.
+
+КІНЕЦЬ ПАКЕТА
