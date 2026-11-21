@@ -1,0 +1,524 @@
+ДИНАМІЧНІ АНКОРИ — ПАКЕТ ІНТЕГРАЦІЇ
+Next.js / React Konva / Zustand / Express / Oracle 21
+JavaScript, без TypeScript
+Дата: 2026-11-21
+
+ВАЖЛИВО
+Це самодостатній приклад інтеграції, а не патч до невідомих файлів проєкту.
+Шляхи імпорту, сигнатури поточного canvasController, типи об'єктів та назви SQL-колонок потрібно зіставити з фактичним кодом/DDL.
+Код охоплює circle і rectangle; для складних SVG/зображень надано контракт адаптера.
+Усі координати у прикладі — координати Stage, а circle/rectangle малюються відносно центру фігури.
+У прикладі не використовується поворот фігури; перед додаванням rotate/scale потрібно підключити перетворення через Konva Transform.
+
+1. АРХІТЕКТУРА І ФАЙЛИ
+src/features/canvas/lib/anchors/anchorGeometry.js
+src/features/canvas/lib/anchors/anchorController.js
+src/features/canvas/ui/AnchorLayer.jsx
+src/features/canvas/ui/AnchorContextMenu.jsx
+src/features/canvas/ui/CanvasAnchorsIntegration.jsx (приклад інтеграції)
+src/store/useCanvasStore.js (фрагмент, інтегрувати в наявний store)
+server/modules/schemes/anchorRepository.js (SQL-псевдокод із bind-параметрами)
+
+У Store: nodes, anchors, connectors — окремі масиви.
+Анкор: {id,parentId,segmentId,t,maxConnections}. Кількість анкорів на сегменті не обмежується.
+Конектор: start:{nodeId,anchorId}, end:{nodeId,anchorId}.
+Фігура з бібліотеки визначає геометрію; конкретний анкор належить екземпляру на схемі.
+Позиція анкора обчислюється, а не дублюється у стані.
+
+2. anchorGeometry.js
+
+```js
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const EPS = 1e-9;
+
+export function getSegments(node) {
+  if (node.type === 'circle') return ['circumference'];
+  if (node.type === 'rectangle') return ['top', 'right', 'bottom', 'left'];
+  // Для library/SVG: adapter має повернути масив сегментів і реалізувати
+  // pointAt(segmentId,t), project(point,segmentId), normalAt(segmentId,t).
+  return [];
+}
+
+export function pointAt(node, segmentId, t) {
+  t = clamp01(t);
+  if (node.type === 'circle' && segmentId === 'circumference') {
+    const a = 2 * Math.PI * t;
+    const r = node.radius ?? 50;
+    return { x: node.x + r * Math.cos(a), y: node.y + r * Math.sin(a) };
+  }
+  if (node.type === 'rectangle') {
+    const w = node.width ?? 100, h = node.height ?? 60;
+    const x0 = node.x - w / 2, y0 = node.y - h / 2;
+    switch (segmentId) {
+      case 'top': return { x: x0 + w * t, y: y0 };
+      case 'bottom': return { x: x0 + w * t, y: y0 + h };
+      case 'left': return { x: x0, y: y0 + h * t };
+      case 'right': return { x: x0 + w, y: y0 + h * t };
+    }
+  }
+  return null;
+}
+
+export function normalAt(node, segmentId, t) {
+  if (node.type === 'circle') {
+    const a = 2 * Math.PI * clamp01(t);
+    return { x: Math.cos(a), y: Math.sin(a) };
+  }
+  return ({ top: {x:0,y:-1}, bottom:{x:0,y:1},
+    left:{x:-1,y:0}, right:{x:1,y:0} })[segmentId] ?? null;
+}
+
+export function projectToSegment(node, segmentId, point) {
+  if (node.type === 'circle' && segmentId === 'circumference') {
+    const a = Math.atan2(point.y - node.y, point.x - node.x);
+    const t = ((a / (2 * Math.PI)) + 1) % 1;
+    return { segmentId, t, point: pointAt(node, segmentId, t) };
+  }
+  if (node.type === 'rectangle') {
+    const w = node.width ?? 100, h = node.height ?? 60;
+    if (w <= EPS || h <= EPS) return null;
+    const left = node.x - w / 2, top = node.y - h / 2;
+    let t;
+    if (segmentId === 'top' || segmentId === 'bottom') t = (point.x - left) / w;
+    else if (segmentId === 'left' || segmentId === 'right') t = (point.y - top) / h;
+    else return null;
+    t = clamp01(t);
+    return { segmentId, t, point: pointAt(node, segmentId, t) };
+  }
+  return null;
+}
+
+export function closestSegment(node, point) {
+  let best = null;
+  for (const segmentId of getSegments(node)) {
+    const candidate = projectToSegment(node, segmentId, point);
+    if (!candidate) continue;
+    const dx = point.x - candidate.point.x, dy = point.y - candidate.point.y;
+    const distance2 = dx*dx + dy*dy;
+    if (!best || distance2 < best.distance2) best = { ...candidate, distance2 };
+  }
+  return best;
+}
+
+export function anchorPosition(node, anchor) {
+  return pointAt(node, anchor.segmentId, anchor.t);
+}
+```
+
+Примітка: при перетягуванні по прямокутнику сегмент НЕ змінюється — точка залишається на обраній стороні.
+Для зміни сторони передбачити окрему команду «Перенести на іншу сторону».
+У circle t=0 та t=1 геометрично одна точка; зберігаємо t у [0,1), окрім прямокутника.
+Для поворотів і scale: screenPointer -> Stage local -> inverse(node transform) -> projection -> forward transform.
+
+3. useCanvasStore.js — ДОДАТИ В ІСНУЮЧИЙ create(...)
+
+```js
+anchors: [],
+selectedAnchorId: null,
+anchorEditMode: null, // null | {nodeId}; не включати в persisted snapshot
+addAnchor: (anchor) => set((s) => ({ anchors: [...s.anchors, anchor] })),
+updateAnchor: (id, patch) => set((s) => ({
+  anchors: s.anchors.map((a) => a.id === id ? {...a, ...patch} : a)
+})),
+removeAnchor: (id) => set((s) => ({
+  anchors: s.anchors.filter((a) => a.id !== id)
+})),
+setAnchorEditMode: (value) => set({anchorEditMode:value}),
+setSelectedAnchorId: (id) => set({selectedAnchorId:id}),
+```
+
+Важливо: add/update/remove у Store — низькорівневі операції. UI має викликати controller, а не напряму Store.
+Для React: const anchors = useCanvasStore(s => s.anchors);
+Не використовувати getNodeAnchors() як реактивний selector, що кожного разу створює новий масив.
+
+4. anchorController.js
+
+```js
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { getSegments, closestSegment, projectToSegment } from './anchorGeometry';
+
+export function createAnchor(nodeId, stagePoint, { maxConnections = 1 } = {}) {
+  const s = useCanvasStore.getState();
+  const node = s.nodes.find(n => n.id === nodeId);
+  if (!node) throw new Error('Node not found');
+  // TODO: перевірити редакторські права з поточного auth/store.
+  const nearest = closestSegment(node, stagePoint);
+  if (!nearest) throw new Error('Geometry does not support anchors');
+  const anchor = {
+    id: crypto.randomUUID(), parentId: nodeId,
+    segmentId: nearest.segmentId, t: nearest.t, maxConnections
+  };
+  s.addAnchor(anchor);
+  return anchor;
+}
+
+export function moveAnchor(anchorId, stagePoint) {
+  const s = useCanvasStore.getState();
+  const anchor = s.anchors.find(a => a.id === anchorId);
+  if (!anchor) throw new Error('Anchor not found');
+  const node = s.nodes.find(n => n.id === anchor.parentId);
+  if (!node) throw new Error('Parent node not found');
+  const projected = projectToSegment(node, anchor.segmentId, stagePoint);
+  if (!projected) throw new Error('Invalid segment');
+  s.updateAnchor(anchorId, { t: projected.t });
+  return projected;
+}
+
+export function deleteAnchor(anchorId, { cascade = false } = {}) {
+  const s = useCanvasStore.getState();
+  const anchor = s.anchors.find(a => a.id === anchorId);
+  if (!anchor) return false;
+  const connected = s.connectors.filter(c =>
+    c.start?.anchorId === anchorId || c.end?.anchorId === anchorId);
+  if (connected.length && !cascade) {
+    throw new Error(`Anchor has ${connected.length} connector(s). Confirm cascade or reassign.`);
+  }
+  // Додати в існуючий Store action setConnectors або removeConnector.
+  if (connected.length) {
+    const ids = new Set(connected.map(c => c.id));
+    s.setConnectors(s.connectors.filter(c => !ids.has(c.id)));
+  }
+  s.removeAnchor(anchorId);
+  return true;
+}
+
+export function validateAnchorLink(anchorId) {
+  const s = useCanvasStore.getState();
+  const anchor = s.anchors.find(a => a.id === anchorId);
+  if (!anchor) return {ok:false,reason:'Anchor not found'};
+  const used = s.connectors.filter(c =>
+    c.start?.anchorId === anchorId || c.end?.anchorId === anchorId).length;
+  if (anchor.maxConnections != null && used >= anchor.maxConnections) {
+    return {ok:false,reason:'Anchor connection limit reached'};
+  }
+  return {ok:true};
+}
+```
+
+Атомарність: у production deleteAnchor має виконуватися одним Store action,
+щоб не виникало проміжного стану з «висячими» посиланнями. Для Undo/Redo
+записувати одну команду з усіма пов'язаними змінами.
+Перевірка прав має бути також на API, а не лише у браузері.
+
+5. AnchorLayer.jsx
+
+```jsx
+'use client';
+import React, { useMemo } from 'react';
+import { Layer, Circle } from 'react-konva';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { anchorPosition, projectToSegment } from '../lib/anchors/anchorGeometry';
+import { moveAnchor } from '../lib/anchors/anchorController';
+
+export default function AnchorLayer({ stageRef, isEditor, visible = true, onAnchorClick, onAnchorContextMenu }) {
+  const anchors = useCanvasStore(s => s.anchors);
+  const nodes = useCanvasStore(s => s.nodes);
+  const nodesById = useMemo(() => new Map(nodes.map(n => [n.id,n])), [nodes]);
+  if (!visible) return null;
+  return (
+    <Layer>
+      {anchors.map(anchor => {
+        const node = nodesById.get(anchor.parentId);
+        if (!node) return null;
+        const p = anchorPosition(node, anchor);
+        if (!p) return null;
+        return (
+          <Circle
+            key={anchor.id}
+            x={p.x} y={p.y} radius={6}
+            fill="green" stroke="black" strokeWidth={1}
+            draggable={isEditor}
+            onClick={e => { e.cancelBubble = true; onAnchorClick?.(anchor); }}
+            onContextMenu={e => {
+              e.evt.preventDefault(); e.cancelBubble = true;
+              onAnchorContextMenu?.(e, anchor);
+            }}
+            dragBoundFunc={absolutePosition => {
+              // Konva dragBoundFunc отримує абсолютні координати.
+              // Перетворюємо їх у координати Stage, враховуючи його zoom/pan.
+              const stage = stageRef.current;
+              if (!stage) return absolutePosition;
+              const inverse = stage.getAbsoluteTransform().copy().invert();
+              const stagePoint = inverse.point(absolutePosition);
+              const projected = projectToSegment(node, anchor.segmentId, stagePoint);
+              return projected
+                ? stage.getAbsoluteTransform().point(projected.point)
+                : absolutePosition;
+            }}
+            onDragEnd={e => {
+              const stage = e.target.getStage();
+              const abs = e.target.getAbsolutePosition();
+              const point = stage.getAbsoluteTransform().copy().invert().point(abs);
+              moveAnchor(anchor.id, point);
+            }}
+          />
+        );
+      })}
+    </Layer>
+  );
+}
+```
+
+StageRef має вказувати на Konva Stage; координати перераховуються для pan/zoom.
+При відображенні preview конектора під час drag краще використати onDragMove
+та тимчасовий локальний стан, не записуючи кожен рух у persisted Store.
+
+6. AnchorContextMenu.jsx — MUI
+
+```jsx
+'use client';
+import React from 'react';
+import { Menu, MenuItem } from '@mui/material';
+
+export default function AnchorContextMenu({ menu, onClose, onAdd, onDelete }) {
+  return (
+    <Menu open={Boolean(menu)} onClose={onClose}
+      anchorReference="anchorPosition"
+      anchorPosition={menu ? {top:menu.clientY,left:menu.clientX} : undefined}>
+      {menu?.kind === 'node' && <MenuItem onClick={() => {onAdd(menu);onClose();}}>
+        Додати анкорну точку
+      </MenuItem>}
+      {menu?.kind === 'anchor' && <MenuItem onClick={() => {onDelete(menu);onClose();}}>
+        Видалити анкор
+      </MenuItem>}
+    </Menu>
+  );
+}
+```
+
+7. CanvasAnchorsIntegration.jsx — ФРАГМЕНТ ПІДКЛЮЧЕННЯ
+
+```jsx
+'use client';
+import React, {useRef,useState} from 'react';
+import {Stage, Layer} from 'react-konva';
+import AnchorLayer from './AnchorLayer';
+import AnchorContextMenu from './AnchorContextMenu';
+import {createAnchor,deleteAnchor} from '../lib/anchors/anchorController';
+
+export default function CanvasAnchorsIntegration({nodes, renderNode, isEditor=true}) {
+  const stageRef = useRef(null);
+  const [menu,setMenu] = useState(null);
+  const [placementNodeId,setPlacementNodeId] = useState(null);
+
+  function getStagePoint() {
+    const stage = stageRef.current;
+    const pointer = stage?.getPointerPosition(); // абсолютні canvas-пікселі
+    if (!stage || !pointer) return null;
+    return stage.getAbsoluteTransform().copy().invert().point(pointer);
+  }
+
+  function onStageClick(e) {
+    if (!isEditor || !placementNodeId) return;
+    // Клік має бути поруч із контуром цільового елемента.
+    const point = getStagePoint();
+    if (!point) return;
+    createAnchor(placementNodeId, point);
+    setPlacementNodeId(null);
+    e.cancelBubble = true;
+  }
+
+  return <>
+    <Stage ref={stageRef} width={900} height={600} onClick={onStageClick}>
+      <Layer>
+        {nodes.map(node => renderNode(node, {
+          onContextMenu: e => {
+            if (!isEditor) return;
+            e.evt.preventDefault();
+            setMenu({kind:'node',nodeId:node.id,
+              clientX:e.evt.clientX,clientY:e.evt.clientY});
+          }
+        }))}
+      </Layer>
+      <AnchorLayer stageRef={stageRef} isEditor={isEditor}
+        onAnchorContextMenu={(e,anchor) => setMenu({kind:'anchor',anchorId:anchor.id,
+          clientX:e.evt.clientX,clientY:e.evt.clientY})}/>
+    </Stage>
+    <AnchorContextMenu menu={menu} onClose={()=>setMenu(null)}
+      onAdd={m=>setPlacementNodeId(m.nodeId)}
+      onDelete={m=>{
+        try { deleteAnchor(m.anchorId); }
+        catch (err) {
+          // Показати MUI Dialog: скасувати, переназначити, або видалити зв'язки.
+          window.alert(err.message);
+        }
+      }}/>
+  </>;
+}
+```
+
+УВАГА: інтеграційний компонент — демонстраційна оболонка, не замінює
+твій існуючий Stage, PaperLayer та canvasController. У наявному Stage треба
+додати AnchorLayer і підключити обробники до наявного контекстного меню.
+Під час placement перевіряти відстань до контуру (наприклад 12 px з урахуванням
+масштабу), щоб клік у довільному місці Stage не створював анкор на далекій фігурі.
+Для цього використати closestSegment(...).distance2 та threshold / stage.scaleX().
+Для UI з hover-preview тримати тимчасову точку в локальному state; зберігати
+лише після кліку. Правий клік на самому анкорі не повинен відкривати меню node.
+
+8. ОНОВЛЕННЯ CircleElement.jsx
+
+```jsx
+import React from 'react';
+import {Group,Circle} from 'react-konva';
+
+export default function CircleElement({el,onDragEnd,onClickEl,onContextMenu,draggable=true}) {
+  if (!el) return null;
+  return <Group x={el.x} y={el.y} draggable={draggable}
+    onDragEnd={onDragEnd}
+    onClick={()=>onClickEl?.(el.id)}
+    onContextMenu={e=>{e.evt.preventDefault();onContextMenu?.(e,el);}}>
+    <Circle radius={el.radius ?? 50} fill={el.fill ?? 'gray'}
+      stroke="black" strokeWidth={2}/>
+  </Group>;
+}
+```
+
+ВИДАЛИТИ el.anchors = [...]. Не мутувати props у render.
+Важливо: після onDragEnd потрібно оновлювати node.x/y у Store.
+Для reader: draggable={false}. Для вибору anchor показувати AnchorLayer
+лише у режимі підключення/редагування/hover відповідно до UI.
+
+9. КОНЕКТОРИ
+
+```js
+const connector = {
+  id: crypto.randomUUID(),
+  start: {nodeId:'node-A',anchorId:'anchor-A1'},
+  end: {nodeId:'node-B',anchorId:'anchor-B1'},
+  routing:'orthogonal'
+};
+```
+
+Для кожного endpoint: знайти anchor за id, node за parentId, викликати
+anchorPosition(node,anchor) та normalAt(node,segmentId,t).
+Для ортогонального маршруту врахувати нормаль як напрямок першої/останньої
+ділянки, далі передати в існуючий routing algorithm.
+При переміщенні фігури або анкора конектор перераховується автоматично.
+Перевіряти maxConnections до створення з'єднання.
+Не дублювати координати endpoint як джерело істини.
+
+10. SNAPSHOT
+
+```js
+export function buildAnchorSnapshot(state) {
+  return {
+    nodes: state.nodes,
+    anchors: state.anchors.map(({id,parentId,segmentId,t,maxConnections}) =>
+      ({id,parentId,segmentId,t,maxConnections})),
+    connectors: state.connectors
+  };
+}
+
+export function restoreAnchorSnapshot(snapshot) {
+  const nodes = snapshot.nodes ?? [];
+  const nodeIds = new Set(nodes.map(n=>n.id));
+  const anchors = (snapshot.anchors ?? []).filter(a =>
+    nodeIds.has(a.parentId) && Number.isFinite(a.t) && a.t >= 0 && a.t <= 1);
+  return {nodes,anchors,connectors:snapshot.connectors ?? []};
+}
+```
+
+Це фрагмент: при інтеграції НЕ перезаписувати інші поля повного snapshot
+(edges, zvt, branches, notes, specTables, images, annotations тощо).
+У production restore слід відхиляти пошкоджений snapshot із діагностикою,
+а не мовчки губити некоректні анкори.
+Встановити schemaVersion і підтримати міграцію старих фіксованих анкорів.
+
+11. ORACLE 21 — ЛОГІЧНА МОДЕЛЬ
+
+DOC_OBJECT:
+  NODE (node-001), ANCHOR (anchor-001), CONNECTOR (connector-001)
+DOC_OBJECT_ATTRIBUTE:
+  ANCHOR segment_id='top', position_t=0.35, max_connections=1
+DOC_OBJECT_LINK:
+  anchor-001 -> node-001 (ANCHOR_OF)
+  connector-001 -> anchor-001 (CONNECTOR_START)
+  connector-001 -> anchor-002 (CONNECTOR_END)
+
+ВАЖЛИВО: це логічна модель; фізичний SQL залежить від реального DDL.
+Не можна припускати, що OBJECT_ID — число, що таблиця має ATTRIBUTE_CODE
+або що DOC_OBJECT_LINK вже існує у такому вигляді.
+Для версій документів потрібні ID конкретних version-object та перевірка,
+що endpoint і anchor належать одній версії аркуша.
+
+12. ПРИКЛАД SQL-ТРАНЗАКЦІЇ (АДАПТУВАТИ ПІД DDL)
+
+-- Приклад умовних назв колонок, НЕ виконувати без звірки зі схемою БД:
+-- INSERT INTO DOC_OBJECT (OBJECT_ID, DOC_VERSION_ID, OBJECT_TYPE)
+-- VALUES (:anchorId, :versionId, 'ANCHOR');
+-- INSERT INTO DOC_OBJECT_ATTRIBUTE (OBJECT_ID, ATTRIBUTE_CODE, VALUE_TEXT)
+-- VALUES (:anchorId, 'segment_id', :segmentId);
+-- INSERT INTO DOC_OBJECT_ATTRIBUTE (OBJECT_ID, ATTRIBUTE_CODE, VALUE_NUMBER)
+-- VALUES (:anchorId, 'position_t', :positionT);
+-- INSERT INTO DOC_OBJECT_LINK (SOURCE_OBJECT_ID, TARGET_OBJECT_ID, LINK_TYPE)
+-- VALUES (:anchorId, :nodeId, 'ANCHOR_OF');
+
+У SchemeService викликати saveSnapshot + upsertNodes + upsertAnchors
++ upsertConnectors + upsertLinks в одній транзакції Oracle connection.
+Використовувати bind variables, batch executeMany, контроль версії (optimistic
+locking) та rollback при будь-якій помилці.
+Не створювати новий stable під час кожного autosave; дотримуватися чинної
+моделі draft/stable/history.
+
+13. API ROUTE / CONTROLLER / SERVICE / REPOSITORY
+
+POST /api/schemes/:schemeId/save
+  authMiddleware -> requirePermission('scheme:edit')
+  -> SchemeController.save
+  -> SchemeService.validateAndSave
+  -> SchemeRepository / AnchorRepository
+
+Перевірити: права на підрозділ/тип схеми, власність об'єктів, валідність
+segmentId, діапазон t, унікальність anchorId, існування node,
+цілісність connector endpoints, maxConnections, schemaVersion.
+Не довіряти client-side permission та parentId із запиту без перевірки.
+
+14. ПРАВИЛА ВИДАЛЕННЯ / ДУБЛЮВАННЯ
+
+Видалення node: в одній команді видалити його anchors і пов'язані connectors
+або застосувати узгоджену політику reassign. Відповідна транзакція у БД.
+Дублювання node: створити новий nodeId, нові anchorId, переписати parentId;
+конектори дублювати лише якщо обидва endpoints належать виділеному набору.
+Undo/Redo: одна команда на додавання/переміщення/видалення разом зі зв'язками.
+
+15. МІГРАЦІЯ СТАРИХ ФІКСОВАНИХ АНКОРІВ
+
+Старий {id:'top',x,y,direction:'top'} -> новий {id:UUID,parentId,
+segmentId:'top',t:0.5}. Для circle: top=0.75, right=0,
+bottom=0.25, left=0.5.
+Зберегти mapping (oldNodeId,oldAnchorId)->newAnchorId та переписати
+посилання конекторів. Не виконувати міграцію повторно після schemaVersion bump.
+Не втрачати вже створені зв'язки; перевірити фактичну модель endpoints.
+
+16. CHECKLIST ТЕСТУВАННЯ
+
+[ ] 0/1/10 анкорів на одній стороні
+[ ] додавання на top/right/bottom/left/circumference
+[ ] drag за межі сегмента: clamp до краю
+[ ] переміщення фігури, зміна radius/width/height
+[ ] Stage zoom/pan
+[ ] підключення до нового анкора
+[ ] перерахунок ортогонального конектора після drag
+[ ] видалення вільного/зайнятого анкора
+[ ] видалення і дублювання node
+[ ] viewer не може змінювати анкори
+[ ] save/load snapshot
+[ ] атомарне збереження JSON + indexed DB
+[ ] rollback на помилці links
+[ ] draft/stable/history
+[ ] міграція старих анкорів
+[ ] performance при великій кількості елементів
+
+17. НАСТУПНИЙ КРОК ДЛЯ ТОЧНОЇ ІНТЕГРАЦІЇ
+
+Для готового patch без TODO потрібні:
+1) поточний useCanvasStore.js;
+2) canvasController.js;
+3) файл Stage/PaperLayer, де рендеряться node і connector;
+4) поточне контекстне меню;
+5) DDL DOC_OBJECT, DOC_OBJECT_ATTRIBUTE, DOC_OBJECT_LINK;
+6) приклад JSON connector та endpoint.
+
+Після цього можна узгодити імпорти, режим редактор/перегляд,
+наявні actions, збереження і SQL без припущень.
