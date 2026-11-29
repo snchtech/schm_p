@@ -1,0 +1,530 @@
+АЛЬБОМ СХЕМ · СПІЛЬНЕ ВИДІЛЕННЯ Й ПЕРЕТЯГУВАННЯ NODES ТА EDGES
+Next.js · JavaScript · react-konva · Zustand
+
+1. ПОВЕДІНКА В РЕДАКТОРІ
+
+• Лівий клік виділяє вузол або лінію. Shift + клік додає або прибирає
+  будь-який із цих об'єктів. Клік по порожньому місцю очищає виділення.
+• Потягніть за будь-який виділений об'єкт. Якщо обидва вузли лінії
+  переміщуються, вся лінія зміщується разом із ними, включно зі згинами.
+  Це діє також для лінії між двома виділеними вузлами без Shift-кліку по ній.
+• У виділеної лінії вільні кінці та згини зміщуються. Прив'язані кінці
+  залишаються на своїх анкорах. Якщо вузол теж виділено, його анкор їде з ним.
+• Якщо лінія не виділена і рухається тільки один з її вузлів, схема
+  використовує чинний розрахунок маршруту від нової позиції анкора.
+• Виділена пряма лінія з двома нерухомими анкорами й без згинів залишиться
+  на місці. Щоб змістити її, виділіть вузли або додайте згин на лінії.
+
+2. КОНТРАКТ ІНТЕГРАЦІЇ
+
+Приклад використовує наявні масиви nodes та edges. Приведіть поля до
+цього контракту у вашому адаптері, якщо структура схеми відрізняється:
+
+node = { id, x, y, rotation, ... }
+edge = {
+  id,
+  source: { nodeId, anchorId }, // або { x, y } для вільного кінця
+  target: { nodeId, anchorId }, // або { x, y }
+  waypoints: [{ x, y }],        // тільки внутрішні точки у координатах схеми
+  routeMode: 'manual',         // або 'auto', поле може бути відсутнє
+  orthogonal: true            // візьміть із вашого типу лінії
+}
+
+resolveEdgePoints(edge, nodesById) — ваш поточний розрахунок маршруту.
+Повертає [{ x, y }, ...] від початку до кінця в координатах схеми.
+Для ручної лінії повертає [початок, ...waypoints, кінець]. Для автоматичної лінії
+бере маршрут із чинного роутера. Кінці визначайте через поточну функцію
+розрахунку позиції анкора з урахуванням повороту й розміру вузла, причому
+позицію вузла читайте саме із переданого nodesById.
+Для відсутньої геометрії або втраченого анкора поверніть [] або скористайтеся
+існуючим fallback, якщо в snapshot збережено останню позицію.
+
+Якщо points зараз є плоским масивом Konva з кінцями, конвертуйте його
+в пари x/y. Під час читання ручної лінії візьміть внутрішні точки
+через slice(1, -1). Під час запису оновіть чинне поле геометрії або
+додайте waypoints у ваш snapshot-мапер. Якщо прив'язки зберігаються в
+окремих зв'язках, побудуйте source/target із них. Під час запису
+зберігайте ті самі ідентифікатори вузлів і анкорів.
+
+3. src/features/mixed-canvas-drag/lib/mixedDragGeometry.js
+
+----- BEGIN mixedDragGeometry.js -----
+const translate = ({ x, y }, dx, dy) => ({ x: x + dx, y: y + dy });
+
+function moveEndpoint(endpoint, dx, dy) {
+  return endpoint.nodeId == null
+    ? { ...endpoint, ...translate(endpoint, dx, dy) }
+    : endpoint;
+}
+
+function joinEndpoint(route, endpoint, horizontal) {
+  const next = route[0];
+
+  if (endpoint.x === next.x || endpoint.y === next.y) {
+    return [endpoint, ...route];
+  }
+
+  const elbow = horizontal
+    ? { x: next.x, y: endpoint.y }
+    : { x: endpoint.x, y: next.y };
+
+  return [endpoint, elbow, ...route];
+}
+
+function keepOrthogonal(route, original) {
+  const source = route[0];
+  const target = route.at(-1);
+  const middle = route.slice(1, -1);
+
+  const startHorizontal = original[0].y === original[1].y;
+  const endHorizontal = original.at(-1).y === original.at(-2).y;
+
+  if (!middle.length) return joinEndpoint([target], source, startHorizontal);
+
+  const fromStart = joinEndpoint(middle, source, startHorizontal);
+  return joinEndpoint(fromStart.reverse(), target, endHorizontal).reverse();
+}
+
+export function prepareMixedDrag(state, resolveEdgePoints) {
+  const { nodes, edges, selectedNodeIds, selectedEdgeIds } = state;
+  const selectedNodes = new Set(selectedNodeIds);
+  const selectedEdges = new Set(selectedEdgeIds);
+  const nodesById = new Map(nodes.map((node) => [node.id, node]));
+  const movedNodes = nodes.filter((node) => selectedNodes.has(node.id));
+
+  const movedEdges = edges.flatMap((edge) => {
+    const sourceMoves = selectedNodes.has(edge.source.nodeId);
+    const targetMoves = selectedNodes.has(edge.target.nodeId);
+    const bothMove = sourceMoves && targetMoves;
+
+    if (!bothMove && !selectedEdges.has(edge.id)) return [];
+
+    const points = resolveEdgePoints(edge, nodesById);
+    if (points.length < 2) return [];
+
+    return [{ edge, points, sourceMoves, targetMoves }];
+  });
+
+  return { nodes, edges, movedNodes, movedEdges };
+}
+
+export function buildMixedPatch(drag, dx, dy) {
+  const nodes = new Map();
+  const edges = new Map();
+
+  if (dx === 0 && dy === 0) return { nodes, edges };
+
+  for (const node of drag.movedNodes) {
+    nodes.set(node.id, { ...node, x: node.x + dx, y: node.y + dy });
+  }
+
+  for (const { edge, points, sourceMoves, targetMoves } of drag.movedEdges) {
+    const source = moveEndpoint(edge.source, dx, dy);
+    const target = moveEndpoint(edge.target, dx, dy);
+    const sourceMovesWithLine = sourceMoves || edge.source.nodeId == null;
+    const targetMovesWithLine = targetMoves || edge.target.nodeId == null;
+
+    if (!sourceMovesWithLine && !targetMovesWithLine && points.length === 2) {
+      continue;
+    }
+
+    const route = points.map((point, index) => {
+      if (index === 0 && !sourceMovesWithLine) return point;
+      if (index === points.length - 1 && !targetMovesWithLine) return point;
+      return translate(point, dx, dy);
+    });
+
+    const adjusted = edge.orthogonal && !(sourceMovesWithLine && targetMovesWithLine)
+      ? keepOrthogonal(route, points)
+      : route;
+
+    const waypoints = adjusted
+      .filter((point, index) => index === 0 ||
+        point.x !== adjusted[index - 1].x || point.y !== adjusted[index - 1].y)
+      .slice(1, -1);
+
+    edges.set(edge.id, {
+      ...edge, source, target, waypoints, routeMode: 'manual',
+    });
+  }
+
+  return { nodes, edges };
+}
+----- END mixedDragGeometry.js -----
+
+При переміщенні маршруту його фактичні згини зберігаються як ручні.
+Це явно фіксує форму, яку бачив користувач. Для ортогональної лінії
+біля нерухомого кінця код добудовує згин. Новий сегмент від анкора
+зберігає горизонтальну/вертикальну вісь вихідного сегмента, якщо
+потрібен додатковий згин. Якщо у вас є окремі правила обходу перешкод
+або напряму виходу з анкора, підключіть свій роутер у keepOrthogonal.
+
+4. useCanvasStore.js · поля чинного Zustand store
+
+У функцію створення вашого store додайте наступні поля. Формат ID
+має бути однаковим у selection, snapshot та прив'язках ліній.
+
+  selectedNodeIds: [],
+  selectedEdgeIds: [],
+  mixedDragPreview: null,
+
+  selectCanvasItem: (kind, id, shiftKey) => set((state) => {
+    const key = kind === 'node' ? 'selectedNodeIds' : 'selectedEdgeIds';
+    const selected = state[key];
+
+    if (shiftKey) {
+      return {
+        [key]: selected.includes(id)
+          ? selected.filter((value) => value !== id)
+          : [...selected, id],
+      };
+    }
+
+    if (selected.includes(id)) return state;
+
+    return { selectedNodeIds: [], selectedEdgeIds: [], [key]: [id] };
+  }),
+
+  clearCanvasSelection: () => set({
+    selectedNodeIds: [], selectedEdgeIds: [],
+  }),
+
+  setMixedDragPreview: (preview) => set({ mixedDragPreview: preview }),
+
+  commitMixedDrag: (drag, patch) => set((state) => {
+    if (state.nodes !== drag.nodes || state.edges !== drag.edges) {
+      return { mixedDragPreview: null };
+    }
+
+    if (!patch.nodes.size && !patch.edges.size) {
+      return { mixedDragPreview: null };
+    }
+
+    return {
+      nodes: patch.nodes.size
+        ? state.nodes.map((node) => patch.nodes.get(node.id) ?? node)
+        : state.nodes,
+      edges: patch.edges.size
+        ? state.edges.map((edge) => patch.edges.get(edge.id) ?? edge)
+        : state.edges,
+      mixedDragPreview: null,
+    };
+  }),
+
+На відкритті іншої схеми очищайте виділення і preview. Після видалення
+об'єктів прибирайте їхні ID з виділення. Модифікуйте nodes/edges
+іммутабельно, бо перевірка посилань захищає від запису поверх даних,
+які змінилися під час drag (наприклад, після socket.on('update')).
+Якщо є undo/redo, реєструйте одну операцію всередині commitMixedDrag.
+У persist та в JSON snapshot включайте дані об'єктів, а службові
+selectedNodeIds, selectedEdgeIds і mixedDragPreview виключіть.
+
+5. src/features/mixed-canvas-drag/model/useMixedCanvasDrag.js
+
+Це готовий хук для миші та клавіші Shift. Він замінює старий drag
+вузлів у режимі виділення. Для pan, додавання конекторів і редагування
+анкорів передавайте enabled=false, поки активний відповідний інструмент.
+worldRef має вказувати на Konva Group у системі координат схеми.
+
+----- BEGIN useMixedCanvasDrag.js -----
+'use client';
+
+import { useEffect, useRef } from 'react';
+import { buildMixedPatch, prepareMixedDrag } from '../lib/mixedDragGeometry';
+
+const DRAG_THRESHOLD = 4;
+
+export function useMixedCanvasDrag({
+  store,
+  worldRef,
+  enabled,
+  resolveEdgePoints,
+  gridSize = 0,
+}) {
+  const current = useRef(null);
+  const settings = useRef(null);
+  settings.current = { enabled, resolveEdgePoints, gridSize };
+
+  function pointerInWorld(event) {
+    const world = worldRef.current;
+    const stage = world?.getStage();
+    if (!stage) return null;
+
+    stage.setPointersPositions(event);
+    const pointer = stage.getPointerPosition();
+    if (!pointer) return null;
+
+    return world.getAbsoluteTransform().copy().invert().point(pointer);
+  }
+
+  useEffect(() => {
+    function cancel() {
+      if (!current.current) return;
+      current.current = null;
+      store.getState().setMixedDragPreview(null);
+    }
+
+    function update(event, finish) {
+      const session = current.current;
+      if (!session) return;
+
+      const state = store.getState();
+      if (!settings.current.enabled ||
+          state.nodes !== session.drag.nodes ||
+          state.edges !== session.drag.edges ||
+          (!finish && !(event.buttons & 1))) {
+        cancel();
+        return;
+      }
+
+      const pointer = pointerInWorld(event);
+      if (!pointer) {
+        cancel();
+        return;
+      }
+
+      if (!session.started) {
+        session.started = Math.hypot(
+          event.clientX - session.clientX,
+          event.clientY - session.clientY,
+        ) >= DRAG_THRESHOLD;
+      }
+
+      if (!session.started) {
+        if (finish) current.current = null;
+        return;
+      }
+
+      const grid = settings.current.gridSize;
+      const dx = pointer.x - session.origin.x;
+      const dy = pointer.y - session.origin.y;
+      const snap = (delta) => grid > 0 ? Math.round(delta / grid) * grid : delta;
+      const patch = buildMixedPatch(session.drag, snap(dx), snap(dy));
+
+      if (finish) {
+        current.current = null;
+        state.commitMixedDrag(session.drag, patch);
+      } else {
+        state.setMixedDragPreview(patch);
+      }
+    }
+
+    const move = (event) => update(event, false);
+    const up = (event) => {
+      if (event.button === 0) update(event, true);
+    };
+    const keyDown = (event) => {
+      if (event.key === 'Escape') cancel();
+    };
+
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', keyDown);
+
+    return () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', keyDown);
+      cancel();
+    };
+  }, [store, worldRef]);
+
+  useEffect(() => {
+    if (!enabled && current.current) {
+      current.current = null;
+      store.getState().setMixedDragPreview(null);
+    }
+  }, [enabled, store]);
+
+  function onItemMouseDown(kind, id, event) {
+    const mouse = event.evt;
+    if (!enabled || mouse.button !== 0) return;
+
+    event.cancelBubble = true;
+    store.getState().selectCanvasItem(kind, id, mouse.shiftKey);
+
+    // Shift використовується для вибору. Звичайний drag починається
+    // наступним натисканням на будь-який виділений об'єкт.
+    if (mouse.shiftKey) return;
+
+    const origin = pointerInWorld(mouse);
+    if (!origin) return;
+
+    current.current = {
+      drag: prepareMixedDrag(store.getState(), resolveEdgePoints),
+      origin,
+      clientX: mouse.clientX,
+      clientY: mouse.clientY,
+      started: false,
+    };
+  }
+
+  return onItemMouseDown;
+}
+----- END useMixedCanvasDrag.js -----
+
+6. CanvasEditor.jsx · підключення до Stage, NodesLayer та EdgesLayer
+
+Адаптуйте імпорти на початку прикладу. NodeView нижче — ваш диспетчер
+компонентів графічної бібліотеки (CircleElement тощо). Передайте йому
+всі чинні props для анкорів, трансформацій, подвійного кліку й меню.
+У прикладі він малює вузол у власній позиції el.x / el.y. Зовнішня
+обгортка Group має нульове зміщення.
+
+----- BEGIN CanvasEditor.jsx -----
+'use client';
+
+import { useMemo, useRef } from 'react';
+import { Group, Layer, Line, Rect, Stage } from 'react-konva';
+import { useMixedCanvasDrag } from '@/features/mixed-canvas-drag/model/useMixedCanvasDrag';
+import { useCanvasStore } from '@/entities/canvas/model/useCanvasStore';
+import { resolveEdgePoints } from '@/entities/canvas/lib/resolveEdgePoints';
+import { NodeView } from '@/entities/canvas/ui/NodeView';
+
+export function CanvasEditor({
+  width, height, pan, zoom, paperWidth, paperHeight, canEdit,
+  tool, gridSize, nodeProps, edgeProps,
+}) {
+  const worldRef = useRef(null);
+  const nodes = useCanvasStore((state) => state.nodes);
+  const edges = useCanvasStore((state) => state.edges);
+  const preview = useCanvasStore((state) => state.mixedDragPreview);
+  const selectedNodeIds = useCanvasStore((state) => state.selectedNodeIds);
+  const selectedEdgeIds = useCanvasStore((state) => state.selectedEdgeIds);
+  const enabled = canEdit && tool === 'select';
+
+  const onItemMouseDown = useMixedCanvasDrag({
+    store: useCanvasStore, worldRef, enabled, resolveEdgePoints, gridSize,
+  });
+
+  const visibleNodes = useMemo(
+    () => nodes.map((node) => preview?.nodes.get(node.id) ?? node),
+    [nodes, preview],
+  );
+  const nodesById = useMemo(
+    () => new Map(visibleNodes.map((node) => [node.id, node])),
+    [visibleNodes],
+  );
+  const selectedNodes = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
+  const selectedEdges = useMemo(() => new Set(selectedEdgeIds), [selectedEdgeIds]);
+
+  function clearOnBackground(event) {
+    if (!enabled || event.evt.button !== 0) return;
+    if (event.target === event.target.getStage() ||
+        event.target.name() === 'scheme-background') {
+      useCanvasStore.getState().clearCanvasSelection();
+    }
+  }
+
+  return (
+    <Stage width={width} height={height} onMouseDown={clearOnBackground}>
+      <Layer>
+        <Group ref={worldRef} x={pan.x} y={pan.y} scaleX={zoom} scaleY={zoom}>
+          <Rect
+            name="scheme-background"
+            width={paperWidth}
+            height={paperHeight}
+            fill="#ffffff"
+          />
+
+          {edges.map((savedEdge) => {
+            const edge = preview?.edges.get(savedEdge.id) ?? savedEdge;
+            const points = resolveEdgePoints(edge, nodesById);
+            if (points.length < 2) return null;
+            const selected = selectedEdges.has(edge.id);
+
+            return (
+              <Line
+                key={edge.id}
+                {...edgeProps?.(edge)}
+                points={points.flatMap(({ x, y }) => [x, y])}
+                stroke={selected ? '#1976d2' : (edge.stroke ?? '#263238')}
+                strokeWidth={edge.strokeWidth ?? 2}
+                hitStrokeWidth={Math.max(edge.strokeWidth ?? 2, 12 / zoom)}
+                draggable={false}
+                onMouseDown={(event) => onItemMouseDown('edge', edge.id, event)}
+              />
+            );
+          })}
+
+          {visibleNodes.map((node) => (
+            <Group
+              key={node.id}
+              onMouseDown={(event) => onItemMouseDown('node', node.id, event)}
+            >
+              <NodeView
+                {...nodeProps?.(node)}
+                el={node}
+                selected={selectedNodes.has(node.id)}
+                draggable={false}
+              />
+            </Group>
+          ))}
+        </Group>
+      </Layer>
+    </Stage>
+  );
+}
+----- END CanvasEditor.jsx -----
+
+У батьківському компоненті монтуйте <CanvasEditor key={schemeId} ... />.
+У прикладі замініть Stage/Layer на ваші наявні, якщо вони вже є. Для
+різних Konva Layer використайте однаковий pan/zoom і початок координат
+в усіх групах, які малюють вузли, лінії та залежні елементи.
+
+Важливо для підключення до поточного редактора
+
+1) У компонентах типу CircleElement передайте draggable={draggable}
+   в кореневий Konva Group. Для цього режиму вимкніть попередні
+   onDragMove/onDragEnd вузлів і стару логіку Shift-виділення в onClick.
+   При збереженні вже виділеної групи звичайне натискання на її елемент
+   зберігає групу, щоб за цей елемент можна було потягнути. Для вибору
+   одного з її елементів спочатку клацніть по порожньому місцю.
+2) Якщо EdgesLayer уже має свій Line або Arrow, додайте до нього
+   onMouseDown, hitStrokeWidth і стиль selected. Залиште ваші
+   onDblClick та onContextMenu. Панорамування зі Stage краще лишити
+   на окремій кнопці миші або в режимі pan. Під час drag не змінюйте
+   pan/zoom, щоб система координат залишалася стабільною.
+3) Анкори, ручки згинів і Transformer користуються власними handlers.
+   При натисканні на таку ручку зупиніть спливання Konva-події
+   (event.cancelBubble = true). Transformer при змішаному виділенні
+   приховайте, якщо він підтримує лише окремий вузол.
+4) Якщо використовуєте рамку виділення, встановлюйте обидва масиви ID
+   в одній дії. Для edges обчислюйте перетин рамки із сегментами
+   маршруту або повне входження маршруту за правилом вашої рамки.
+   У прикладі реалізовано виділення кліком і Shift-кліком.
+5) Для ЗВТ, прив'язаних гілок, індикаторів вкладень і підписів, які
+   обчислюють позицію з геометрії, використовуйте видимі вузли і
+   resolveEdgePoints(previewEdge ?? savedEdge, nodesById), як EdgesLayer.
+   Якщо вони зберігають окремі абсолютні координати, додайте їх
+   наявний перерахунок до тієї самої транзакції commitMixedDrag.
+6) gridSize округлює спільне зміщення від початкової позиції. Це
+   зберігає відстані між об'єктами. Якщо потрібно прив'язати конкретний
+   вузол до абсолютної сітки, знайдіть його snappedX/snappedY та
+   застосуйте різницю до всієї групи один раз.
+7) Збереження в Oracle і надалі викликайте через canvasController та
+   поточний save. Додайте в наявний snapshot-мапер джерело/ціль,
+   waypoints і routeMode або їхні еквіваленти. Якщо нормалізовані edges
+   використовують власний мапер, запишіть відповідні поля геометрії
+   в ньому. Читайте тільки підтверджені nodes/edges зі store.
+
+7. ПЕРЕВІРКА У ВАШОМУ РЕДАКТОРІ
+
+• A + Shift B + Shift edge A–B, переміщення (40, 20) → обидва вузли
+  та всі згини отримують один і той самий зсув.
+• A + Shift B, edge A–B без явного виділення → лінія зберігає форму.
+• A + Shift edge A–B, B залишається → згини зміщуються, правий або
+  лівий анкор на B зберігає позицію, ортогональні сегменти лишаються.
+• Лише A → невиділений edge A–B використовує існуючий роутер.
+• Вільна лінія без вузлів → переміщуються її кінці та згини.
+• Zoom 200% → рух вказівника на 100 px дає 50 одиниць схеми за gridSize=0.
+• Escape та втрата фокусу → початкові позиції. Відпускання миші поза
+  Stage → drag підтверджується. Viewer/втрата lock → drag не записується.
+• Save → повторне відкриття → ручні згини та прив'язки відновлюються.
+
+Для canEdit передайте чинну перевірку ролі, режиму редактора й edit lock.
+Приклад використовує масиви nodes/edges, настільну мишу та власний
+адаптер до вашого роутера. Перевірте поведінку з вашим рендерером,
+оскільки вихідні файли проєкту до цього запиту не додані.

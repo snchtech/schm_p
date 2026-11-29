@@ -1,0 +1,536 @@
+АЛЬБОМ СХЕМ
+Стилі текстових блоків у редакторі
+Next.js · React Konva · MUI · Zustand · JavaScript
+
+1. ЯК ЦЕ ВИГЛЯДАТИМЕ
+
+Залиште створення підпису, вільного тексту, примітки й таблиці в
+чинних формах. У кожній формі використайте один компонент TextStyleControls
+поруч із multiline TextField. Він має поле розміру й кнопку «Курсив».
+Для наявних об'єктів відкривайте одну спільну панель у вигляді діалогу
+з команди «Редагувати текст» у контекстному меню або з подвійного кліку.
+Якщо пізніше додасте бічну панель властивостей, вона може використати
+ті самі controls і команду збереження. Одночасно залишайте один
+активний редактор властивостей для вибраного об'єкта.
+
+Стилі застосовуються до всього блоку. У таблиці є стиль за замовчуванням
+для всіх комірок і можливість перевизначити обидва параметри для окремої
+комірки. Комірка з власним стилем зберігає його при зміні стилю таблиці.
+Кнопка «Успадкувати стиль таблиці» повертає успадкування.
+«Скасувати» відкидає чернетку, «Застосувати» записує текст і стиль разом.
+Розмір зберігається в пікселях аркуша. Konva масштабує його разом з
+аркушем за чинного zoom. Зміна масштабу не переписує fontSize.
+
+2. КОНТРАКТ ІНТЕГРАЦІЇ
+
+Список, використаний у прикладі,     Поля
+labels                              id, x, y, text, textStyle?
+freeTexts                           id, x, y, width?, text, textStyle?
+notes                               id, x, y, width?, text, textStyle?
+specTables                          id, x, y, textStyle?, columns, rows
+columns[]                           id, width
+rows[]                              id, minHeight?, cells
+cells[]                             id, columnId, text, textStyle?
+
+textStyle = { fontSize: 16, italic: true }
+Відсутній або null стиль комірки означає успадкування обох параметрів.
+Приклад зберігає ваші чинні масиви. Якщо label лежить у nodes або callouts,
+notes представлені як один блок чи рядки читаються із DOC_OBJECT,
+зіставте поля у мапері й у TEXT_COLLECTIONS. Для label, прив'язаного
+до лінії, візьміть x/y з чинного розрахунку позиції підпису, а textStyle
+з його власника. Заголовок таблиці можна подавати як перший рядок або
+застосовувати ті самі props у чинному шарі заголовків.
+
+3. FILE model/textStyle.js
+===== BEGIN textStyle.js =====
+export const MIN_TEXT_SIZE = 8
+export const MAX_TEXT_SIZE = 72
+export const DEFAULT_TEXT_STYLE = Object.freeze({ fontSize: 14, italic: false })
+
+export function resolveTextStyle(style, fallback = DEFAULT_TEXT_STYLE) {
+  return {
+    fontSize: Number.isFinite(style?.fontSize)
+      ? Math.min(MAX_TEXT_SIZE, Math.max(MIN_TEXT_SIZE, Math.round(style.fontSize)))
+      : fallback.fontSize,
+    italic: typeof style?.italic === 'boolean' ? style.italic : fallback.italic,
+  }
+}
+
+export function readLegacyTextStyle(entity, fallback = DEFAULT_TEXT_STYLE) {
+  // Старі об’єкти могли зберігати параметри безпосередньо в записі.
+  const legacy = resolveTextStyle({
+    fontSize: entity.fontSize,
+    italic: typeof entity.italic === 'boolean' ? entity.italic
+      : typeof entity.fontStyle === 'string'
+        ? entity.fontStyle.split(/\s+/).includes('italic') : undefined,
+  }, fallback)
+  return resolveTextStyle(entity.textStyle, legacy)
+}
+
+export function readCellTextStyle(cell, tableStyle) {
+  // Явний null перекриває legacy-поля після скидання стилю комірки.
+  return cell.textStyle === null ? tableStyle : readLegacyTextStyle(cell, tableStyle)
+}
+
+export function hasCellTextOverride(cell) {
+  return cell.textStyle != null ||
+    (cell.textStyle === undefined &&
+      (cell.fontSize != null || cell.italic != null || cell.fontStyle != null))
+}
+
+export function toKonvaTextStyle(style, { bold = false } = {}) {
+  const { fontSize, italic } = resolveTextStyle(style)
+  return {
+    fontSize,
+    fontStyle: [italic && 'italic', bold && 'bold'].filter(Boolean).join(' ') || 'normal',
+  }
+}
+
+export function parseFontSize(input) {
+  if (!/^\d+$/.test(String(input).trim())) return null
+  const value = Number(input)
+  return value >= MIN_TEXT_SIZE && value <= MAX_TEXT_SIZE ? value : null
+}
+===== END textStyle.js =====
+
+Для схеми зі старими розмірами за межами 8–72 змініть межі до
+інтеграції. Якщо в старих шарах були різні значення за замовчуванням,
+збережіть їх у TEXT_DEFAULTS нижче. Якщо старий layer малював жирний
+текст, передайте наявний bold у toKonvaTextStyle. Конвертування
+застосовується лише до розміру й курсиву.
+
+4. FILE ui/TextStyleControls.jsx
+===== BEGIN TextStyleControls.jsx =====
+'use client'
+
+import { Stack, TextField, ToggleButton } from '@mui/material'
+import { MAX_TEXT_SIZE, MIN_TEXT_SIZE, parseFontSize } from '../model/textStyle'
+
+export default function TextStyleControls({ value, onChange, disabled }) {
+  const invalid = parseFontSize(value.fontSize) === null
+  return (
+    <Stack direction="row" spacing={1} alignItems="flex-start">
+      <TextField
+        label="Розмір тексту (px)"
+        size="small"
+        type="number"
+        value={value.fontSize}
+        onChange={event => onChange({ ...value, fontSize: event.target.value })}
+        error={invalid}
+        helperText={invalid ? `Введіть ціле число від ${MIN_TEXT_SIZE} до ${MAX_TEXT_SIZE}` : undefined}
+        slotProps={{ htmlInput: { min: MIN_TEXT_SIZE, max: MAX_TEXT_SIZE, step: 1 } }}
+        disabled={disabled}
+      />
+      <ToggleButton
+        value="italic"
+        size="small"
+        selected={value.italic}
+        onChange={() => onChange({ ...value, italic: !value.italic })}
+        disabled={disabled}
+        sx={{ fontStyle: 'italic' }}
+      >
+        Курсив
+      </ToggleButton>
+    </Stack>
+  )
+}
+===== END TextStyleControls.jsx =====
+
+Для версій MUI, де TextField не підтримує slotProps.htmlInput,
+передайте той самий об'єкт через inputProps. У локальній чернетці
+fontSize може бути рядком або порожнім після Backspace. У Zustand
+передається лише валідоване число через parseFontSize.
+
+5. FILE model/textTargets.js
+===== BEGIN textTargets.js =====
+import {
+  DEFAULT_TEXT_STYLE, hasCellTextOverride, readCellTextStyle, readLegacyTextStyle,
+} from './textStyle'
+
+export const TEXT_COLLECTIONS = {
+  label: 'labels', freeText: 'freeTexts', note: 'notes',
+  table: 'specTables', tableCell: 'specTables',
+}
+
+export const TEXT_DEFAULTS = {
+  label: DEFAULT_TEXT_STYLE,
+  freeText: DEFAULT_TEXT_STYLE,
+  note: DEFAULT_TEXT_STYLE,
+  table: DEFAULT_TEXT_STYLE,
+}
+
+export function readTextTarget(state, target) {
+  if (!Object.hasOwn(TEXT_COLLECTIONS, target.kind)) return null
+  const collection = TEXT_COLLECTIONS[target.kind]
+  const root = state[collection]?.find(item => item.id === target.id)
+  if (!root) return null
+  const kind = target.kind === 'tableCell' ? 'table' : target.kind
+  const style = readLegacyTextStyle(root, TEXT_DEFAULTS[kind])
+
+  if (target.kind !== 'tableCell') {
+    return { collection, root, style, text: root.text ?? '', inherit: false }
+  }
+
+  const row = root.rows?.find(item => item.id === target.rowId)
+  const cell = row?.cells?.find(item => item.id === target.cellId)
+  if (!cell) return null
+
+  return {
+    collection, root, row, cell, tableStyle: style,
+    style: readCellTextStyle(cell, style),
+    inherit: !hasCellTextOverride(cell),
+    text: cell.text ?? '',
+  }
+}
+
+export function createTextPatch(state, target, expectedRoot, draft) {
+  const current = readTextTarget(state, target)
+  if (!current || current.root !== expectedRoot) return null
+  const textStyle = draft.inherit && current.cell ? null : draft.style
+  let updated
+
+  if (current.cell) {
+    updated = {
+      ...current.root,
+      rows: current.root.rows.map(row => row === current.row ? {
+        ...row,
+        cells: row.cells.map(cell => cell === current.cell
+          ? { ...cell, text: draft.text, textStyle } : cell),
+      } : row),
+    }
+  } else {
+    updated = {
+      ...current.root,
+      ...(target.kind === 'table' ? {} : { text: draft.text }),
+      textStyle,
+    }
+  }
+
+  return {
+    [current.collection]: state[current.collection].map(item =>
+      item === current.root ? updated : item),
+    isDirty: true,
+  }
+}
+===== END textTargets.js =====
+
+6. ADD useCanvasStore.js і canvasController.js
+
+У store імпортуйте createTextPatch і додайте action усередині create.
+Якщо у вас є транзакція історії, передайте patch їй одним записом
+і позначте dirty через ваш механізм. Перевірка expectedRoot розрахована
+на іммутабельні зміни Zustand. Вона захищає від перезапису зміни,
+яка відбулася після відкриття форми. Для таблиці перевіряється весь
+запис таблиці, включно з її рядками.
+
+===== BEGIN useCanvasStore addition =====
+commitTextEdit: (target, expectedRoot, draft) => {
+  const patch = createTextPatch(get(), target, expectedRoot, draft)
+  if (!patch) return false
+  set(patch)
+  return true
+},
+===== END useCanvasStore addition =====
+
+Імпортуйте parseFontSize у canvasController. canEditNow — ваш чинний
+предикат ролі, режиму, поточної версії й edit lock.
+
+===== BEGIN canvasController addition =====
+export function createTextCommands(store, canEditNow) {
+  return {
+    saveText(target, expectedRoot, draft) {
+      const inherit = target.kind === 'tableCell' && draft.inherit === true
+      const fontSize = parseFontSize(draft.style.fontSize)
+      if ((!inherit && fontSize === null) || !canEditNow()) return false
+      return store.getState().commitTextEdit(target, expectedRoot, {
+        text: draft.text,
+        inherit,
+        style: { fontSize, italic: draft.style.italic === true },
+      })
+    },
+  }
+}
+===== END canvasController addition =====
+
+7. FILE ui/TextEditDialog.jsx
+===== BEGIN TextEditDialog.jsx =====
+'use client'
+
+import { useState } from 'react'
+import {
+  Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, TextField,
+} from '@mui/material'
+import TextStyleControls from './TextStyleControls'
+import { parseFontSize } from '../model/textStyle'
+
+export default function TextEditDialog({ session, canEdit, onSave, onClose }) {
+  const { target, initial } = session
+  const [draft, setDraft] = useState(() => ({
+    text: initial.text, style: initial.style, inherit: initial.inherit,
+  }))
+  const [failed, setFailed] = useState(false)
+
+  function submit(event) {
+    event.preventDefault()
+    if (!canEdit || (!draft.inherit && parseFontSize(draft.style.fontSize) === null)) return
+    if (onSave(target, initial.root, draft)) onClose()
+    else setFailed(true)
+  }
+
+  return (
+    <Dialog open onClose={onClose} fullWidth maxWidth="sm" aria-labelledby="text-edit-title">
+      <form onSubmit={submit}>
+        <DialogTitle id="text-edit-title">
+          {target.kind === 'table' ? 'Стиль тексту таблиці' : 'Редагувати текст'}
+        </DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={2}>
+            {failed && (
+              <Alert severity="warning">
+                Не вдалося застосувати зміни. Перевірте доступ або відкрийте об'єкт повторно.
+              </Alert>
+            )}
+            {target.kind !== 'table' && (
+              <TextField
+                label="Текст"
+                multiline
+                minRows={3}
+                autoFocus
+                value={draft.text}
+                onChange={event => {
+                  const text = event.target.value
+                  setDraft(current => ({ ...current, text }))
+                }}
+                disabled={!canEdit}
+              />
+            )}
+            <TextStyleControls
+              value={draft.style}
+              onChange={style => setDraft(current => ({ ...current, style, inherit: false }))}
+              disabled={!canEdit}
+            />
+            {target.kind === 'tableCell' && (
+              <Button
+                disabled={!canEdit || draft.inherit}
+                onClick={() => setDraft(current => ({
+                  ...current, style: initial.tableStyle, inherit: true,
+                }))}
+              >
+                {draft.inherit ? 'Стиль успадковано' : 'Успадкувати стиль таблиці'}
+              </Button>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={onClose}>Скасувати</Button>
+          <Button type="submit" variant="contained"
+            disabled={!canEdit || (!draft.inherit && parseFontSize(draft.style.fontSize) === null)}>
+            Застосувати
+          </Button>
+        </DialogActions>
+      </form>
+    </Dialog>
+  )
+}
+===== END TextEditDialog.jsx =====
+
+У CanvasEditor один екземпляр діалогу. Додайте до наявного компонента
+з імпортами useState, TextEditDialog, readTextTarget, createTextCommands
+і useCanvasStore. CanvasEditor має перемонтовуватися за schemeId і
+versionId або очищати session при переході, як у пакеті Ctrl+C / Ctrl+V.
+
+const [textSession, setTextSession] = useState(null)
+
+function openTextEditor(target) {
+  if (!canEditNow()) return
+  const initial = readTextTarget(useCanvasStore.getState(), target)
+  if (initial) setTextSession({ target, initial })
+}
+
+const textCommands = createTextCommands(useCanvasStore, canEditNow)
+
+У JSX поруч зі Stage (поза Konva) і за межами інших HTML-форм:
+
+{textSession && (
+  <TextEditDialog
+    key={JSON.stringify(textSession.target)}
+    session={textSession}
+    canEdit={canEdit}
+    onSave={textCommands.saveText}
+    onClose={() => setTextSession(null)}
+  />
+)}
+
+Підключення до чинних контекстних меню й event handlers:
+
+openTextEditor({ kind: 'label', id: label.id })
+openTextEditor({ kind: 'freeText', id: freeText.id })
+openTextEditor({ kind: 'note', id: note.id })
+openTextEditor({ kind: 'table', id: table.id })
+openTextEditor({ kind: 'tableCell', id: table.id, rowId: row.id, cellId: cell.id })
+
+Наприклад, у меню вузла текстової сутності:
+
+<MenuItem disabled={!canEdit} onClick={() => {
+  openTextEditor({ kind: 'note', id: contextMenu.id })
+  closeContextMenu()
+}}>
+  Редагувати текст
+</MenuItem>
+
+Використайте чинний guard гарячих клавіш для MUI-діалогів. Якщо
+гарячі клавіші слухають на window, пропускайте події з input, textarea,
+contenteditable та відкритого діалогу. Режим reader продовжує малювати
+текст зі стилями й використовує чинний перегляд об'єктів.
+
+8. ДОДАТИ В ЧИННІ ФОРМИ СТВОРЕННЯ
+
+Приклад для примітки. Повторіть підключення для label, freeText і
+форми таблиці. Якщо чернетка форми живе у спільному form state,
+зберігайте draftStyle там. На відкритті нової форми ініціалізуйте
+відповідний TEXT_DEFAULTS.
+
+const [draftStyle, setDraftStyle] = useState(TEXT_DEFAULTS.note)
+
+<TextStyleControls value={draftStyle} onChange={setDraftStyle} disabled={!canEdit} />
+
+У чинному submit handler:
+
+const fontSize = parseFontSize(draftStyle.fontSize)
+if (fontSize === null || !canEditNow()) return
+
+// payload — наявні валідовані поля форми. Геометрію, ID та решту даних
+// формує чинний createNote, createLabel, createFreeText або createTable.
+createNote({ ...payload, textStyle: { fontSize, italic: draftStyle.italic } })
+
+Для таблиці передайте textStyle самій таблиці. Для нових комірок
+textStyle можна пропустити. Для внесення даних та стилю комірок
+відкривайте спільний діалог з kind: 'tableCell' після створення таблиці
+або використайте TextStyleControls у чинній формі її заповнення.
+
+9. KONVA. ПІДПИСИ, ВІЛЬНИЙ ТЕКСТ, ПРИМІТКИ, ТАБЛИЦІ
+
+Додайте одні й ті самі props у чинний компонент Konva.Text. Перед ними
+залиште x/y, колір, fontFamily, чинний onDblClick і решту геометрії.
+Для багаторядкового тексту залиште width і wrap="word". Якщо height
+фіксований, перевірте що збільшений текст вміщується. Для автоматичної
+висоти приберіть height у Text та оновіть фон, рамку і зону кліку
+з урахуванням нової висоти. Компонент Text малюється в тому самому
+Stage/Group, де діє чинний pan/zoom.
+
+<Text
+  {...existingKonvaProps}
+  text={item.text ?? ''}
+  {...toKonvaTextStyle(readLegacyTextStyle(item, TEXT_DEFAULTS.note))}
+/>
+
+У шарі label або freeText замініть note на відповідний ключ.
+Для таблиці нижче наведений готовий приклад автоматичної висоти
+рядків. Його можна застосувати і до чинних компонентів таблиці,
+перенісши до них buildTableRows і props комірки. Вимірювання і
+рендер використовують однакові width, padding, fontFamily та wrap.
+
+===== BEGIN StyledTable.jsx =====
+'use client'
+
+import { useMemo } from 'react'
+import Konva from 'konva'
+import { Group, Rect, Text } from 'react-konva'
+import { readCellTextStyle, readLegacyTextStyle, toKonvaTextStyle } from '../model/textStyle'
+import { TEXT_DEFAULTS } from '../model/textTargets'
+
+function buildTableRows(table) {
+  const tableStyle = readLegacyTextStyle(table, TEXT_DEFAULTS.table)
+  let y = 0
+  return table.rows.map(row => {
+    let x = 0
+    let height = row.minHeight ?? 28
+    const byColumn = new Map(row.cells.map(cell => [cell.columnId, cell]))
+    const cells = table.columns.map(column => {
+      const cell = byColumn.get(column.id)
+      const props = {
+        width: column.width, padding: 4, wrap: 'word',
+        fontFamily: 'Arial', lineHeight: 1.2, text: cell?.text ?? '',
+        ...toKonvaTextStyle(cell ? readCellTextStyle(cell, tableStyle) : tableStyle),
+      }
+      const measure = new Konva.Text(props)
+      height = Math.max(height, Math.ceil(measure.height()))
+      measure.destroy()
+      const entry = { cell, x, props, columnId: column.id }
+      x += column.width
+      return entry
+    })
+    const layout = { row, cells, y, height }
+    y += height
+    return layout
+  })
+}
+
+export default function StyledTable({ table, onEditCell, onEditTable, onContextMenu }) {
+  const layout = useMemo(() => buildTableRows(table), [table])
+
+  return (
+    <Group x={table.x} y={table.y} onContextMenu={onContextMenu}>
+      {layout.map(({ row, cells, y, height }) => (
+        <Group key={row.id} y={y}>
+          {cells.map(({ cell, x, props, columnId }) => (
+            <Group key={columnId} x={x} onDblClick={() => {
+              if (cell) onEditCell?.({ kind: 'tableCell', id: table.id,
+                rowId: row.id, cellId: cell.id })
+              else onEditTable?.({ kind: 'table', id: table.id })
+            }}>
+              <Rect width={props.width} height={height} fill="white" stroke="#64748b" strokeWidth={1} />
+              <Text {...props} listening={false} />
+            </Group>
+          ))}
+        </Group>
+      ))}
+    </Group>
+  )
+}
+===== END StyledTable.jsx =====
+
+StyledTable монтуйте у чинному клієнтському Konva-шарі без SSR,
+оскільки вимірювання працює через браузерний canvas. Якщо таблиця
+використовує вебшрифт, перераховуйте layout після завантаження шрифту
+та використовуйте той самий fontFamily для вимірювання і рендеру.
+Подавайте додатні ширини колонок, достатні для padding. Для мерджених
+комірок, фіксованого аркуша, drag або ресайзу використайте чинний
+layout таблиці та додайте до нього вимірювання відображуваного тексту.
+
+Документація Konva.Text
+https://konvajs.org/api/Konva.Text.html
+
+10. SNAPSHOT, ORACLE І ПЕРЕВІРКА
+
+• Якщо snapshots формуються явним мапером, додайте textStyle для
+  labels, freeTexts, notes, таблиць і вкладених комірок. Збережіть явний
+  null у комірці, щоб старі fontSize/fontStyle не повернулися після
+  повторного відкриття. Старі snapshots читаються через readLegacyTextStyle.
+  Для явного мапера об’єкта або комірки використайте цей фрагмент
+  разом з уже наявними полями та застосуйте його також при читанні:
+
+  function mapTextStyle(record) {
+    return record.textStyle === undefined ? {} : { textStyle: record.textStyle }
+  }
+
+  // При серіалізації однієї комірки:
+  const cellSnapshot = { ...existingCellFields, ...mapTextStyle(cell) }
+
+• JSON snapshot містить об'єкти стилю разом із текстом. Якщо indexed
+  DOC_OBJECT/DOC_ATTRIBUTE використовуються для окремого відновлення
+  об'єктів, доповніть чинні мапери стилем для відповідних вузлів,
+  таблиці та комірок. Достатньо наявного JSON-поля атрибутів або
+  двох атрибутів FONT_SIZE та ITALIC з ознакою успадкування для комірки.
+  Зберігайте snapshot та наявні індекси в чинній транзакції.
+• Для експорту з готового Stage стилі надходять із Konva.Text. Якщо
+  у вас окремий генератор PDF або SVG, застосуйте ті самі правила
+  розміру, курсиву й успадкування в його текстовому рендері.
+• Перевірте кожен тип при створенні й повторному редагуванні. Окремо
+  перевірте порожній/дробовий fontSize, межі 8 і 72, «Скасувати»,
+  Undo, зміну zoom, збереження старої схеми й відкриття нової.
+• У таблиці змініть стиль за замовчуванням, відредагуйте одну комірку,
+  знову змініть стиль таблиці й поверніть успадкування. Перевірте переноси
+  та висоту рядка, а після повторного відкриття — стиль комірки.
+• Перевірте втрату edit lock під час редагування, видалення об'єкта
+  під час відкритого діалогу та Ctrl+C / Ctrl+V всередині textarea.

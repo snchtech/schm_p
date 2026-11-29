@@ -1,0 +1,486 @@
+АЛЬБОМ СХЕМ
+Експорт JSON, імпорт JSON і копія схеми
+Next.js / React Konva / Zustand / MUI / Express / Oracle 21
+JavaScript
+
+1. Підключення
+
+Перенесіть блоки FILE в зазначені файли. Нових npm-залежностей немає.
+Модуль перенесення використовує той самий snapshot, що і кнопка «Зберегти».
+Приклад розрахований на плоскі масиви полотна у snapshot. Якщо ваш формат
+має вкладений canvas або поля названо інакше, адаптуйте мапінг у контролері
+та списку COLLECTIONS. Код репозиторію застосунку для звірки недоступний.
+
+«Експорт JSON» завантажує вміст поточного редактора разом із незбереженими змінами.
+«Копія схеми» завантажує JSON із порожніми картками nodes та edges.
+«Імпорт JSON» спочатку перевіряє файл, потім пропонує замінити вміст
+відкритої схеми. Запис у БД відбувається через штатне ручне збереження.
+
+Контракт файлу v1
+{ "format": "scheme-snapshot", "formatVersion": 1, "mode": "full",
+  "schemeType": "equipment", "snapshot": { "nodes": [], "edges": [] } }
+
+schemeType — код із вашого довідника. formatVersion стосується обгортки.
+За наявності внутрішньої версії snapshot її перевіряє штатний валідатор.
+Чистий JSON зі старої БД конвертуйте через штатну міграцію і загорніть у цей формат.
+
+===== FILE src/entities/scheme/model/snapshotCollections.js =====
+export const COLLECTIONS = [
+  'nodes', 'edges', 'anchors', 'connectors', 'branches', 'zvt',
+  'notes', 'callouts', 'specTables', 'images', 'attachments', 'groupLines',
+]
+
+===== FILE src/features/scheme-transfer/lib/schemeTransfer.js =====
+import { COLLECTIONS } from '@/entities/scheme/model/snapshotCollections'
+
+const MAX_BYTES = 20 * 1024 * 1024
+const FORMAT = 'scheme-snapshot'
+const MODES = new Set(['full', 'copy'])
+const BLOCKED_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+const DB_KEYS = new Set([
+  'docResourceId', 'docVersionId', 'docObjectId',
+  'doc_resource_id', 'doc_version_id', 'doc_object_id',
+])
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isId(value) {
+  return (typeof value === 'string' && value.trim().length > 0)
+    || Number.isSafeInteger(value)
+}
+
+function parsePortableJson(text) {
+  return JSON.parse(text, (key, value) => {
+    if (BLOCKED_KEYS.has(key)) throw new Error('JSON містить недопустиме поле.')
+    if (DB_KEYS.has(key)) return undefined
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new Error('JSON містить число поза допустимим діапазоном.')
+    }
+    return value
+  })
+}
+
+function indexCollection(items, name) {
+  const indexed = new Map()
+  for (const item of items) {
+    if (!isRecord(item) || !isId(item.id)) {
+      throw new Error(`У ${name} є об’єкт без коректного id.`)
+    }
+    const key = String(item.id)
+    if (indexed.has(key)) throw new Error(`Повторний id ${key} у ${name}.`)
+    indexed.set(key, item)
+  }
+  return indexed
+}
+
+export function validateSnapshot(snapshot) {
+  if (!isRecord(snapshot) || !Array.isArray(snapshot.nodes)
+      || !Array.isArray(snapshot.edges)) {
+    throw new Error('У snapshot мають бути масиви nodes та edges.')
+  }
+  for (const key of COLLECTIONS) {
+    if (Object.hasOwn(snapshot, key) && !Array.isArray(snapshot[key])) {
+      throw new Error(`Поле ${key} має бути масивом.`)
+    }
+  }
+  const nodes = indexCollection(snapshot.nodes, 'nodes')
+  indexCollection(snapshot.edges, 'edges')
+  const branches = indexCollection(snapshot.branches ?? [], 'branches')
+  const anchorIdsByNode = new Map()
+
+  function addAnchor(nodeId, anchor) {
+    if (!isId(nodeId) || !isId(anchor?.id) || !nodes.has(String(nodeId))) {
+      throw new Error('Анкор має некоректний id або посилається на відсутній вузол.')
+    }
+    const key = String(nodeId)
+    const anchorIds = anchorIdsByNode.get(key) ?? new Set()
+    anchorIds.add(String(anchor.id))
+    anchorIdsByNode.set(key, anchorIds)
+  }
+
+  for (const node of nodes.values()) {
+    if (node.anchors != null && !Array.isArray(node.anchors)) {
+      throw new Error(`Анкори вузла ${node.id} мають бути масивом.`)
+    }
+    for (const anchor of node.anchors ?? []) addAnchor(node.id, anchor)
+  }
+  for (const anchor of snapshot.anchors ?? []) addAnchor(anchor?.nodeId, anchor)
+
+  for (const connector of snapshot.connectors ?? []) {
+    for (const end of [connector?.start, connector?.end]) {
+      if (!isId(end?.nodeId) || !isId(end?.anchorId)
+          || !anchorIdsByNode.get(String(end.nodeId))?.has(String(end.anchorId))) {
+        throw new Error(`Конектор ${connector?.id ?? ''} має відсутній вузол або анкор.`)
+      }
+    }
+  }
+  for (const device of snapshot.zvt ?? []) {
+    if (!isId(device?.branch_id) || !branches.has(String(device.branch_id))) {
+      throw new Error(`ЗВТ ${device?.id ?? ''} посилається на відсутню гілку.`)
+    }
+  }
+  if (snapshot.sheet != null && !isRecord(snapshot.sheet)) {
+    throw new Error('Шапка аркуша має бути об’єктом.')
+  }
+  return snapshot
+}
+
+// Окрема фабрика для кожної картки. Якщо в проєкті є чинна фабрика, імпортуйте її.
+function emptyElementData() {
+  return { title: '', equipmentId: null, markId: null, parameters: [], updatedAt: null }
+}
+
+function clearCard(item) {
+  const graphic = { ...item }
+  // Тут перелічені відомі старі плоскі поля. Додайте фактичні поля з вашої БД.
+  for (const key of [
+    'equipmentId', 'equipment_id', 'externalId', 'external_id',
+    'markId', 'mark_id', 'parameters', 'infoCard',
+  ]) delete graphic[key]
+  return { ...graphic, elementData: emptyElementData() }
+}
+
+function copySnapshot(snapshot) {
+  return {
+    ...snapshot,
+    nodes: snapshot.nodes.map(clearCard),
+    edges: snapshot.edges.map(clearCard),
+  }
+}
+
+export function makeSchemeFile(snapshot, { schemeType, mode }) {
+  if (!MODES.has(mode) || typeof schemeType !== 'string' || !schemeType.trim()) {
+    throw new Error('Вкажіть допустимий режим і тип схеми.')
+  }
+  const portable = validateSnapshot(parsePortableJson(JSON.stringify(snapshot)))
+  return {
+    format: FORMAT,
+    formatVersion: 1,
+    mode,
+    schemeType,
+    snapshot: mode === 'copy' ? copySnapshot(portable) : portable,
+  }
+}
+
+export async function readSchemeFile(file, targetType) {
+  if (!file || file.size === 0) throw new Error('Файл порожній.')
+  if (file.size > MAX_BYTES) throw new Error('Розмір JSON перевищує 20 МіБ.')
+  let data
+  try {
+    data = parsePortableJson(await file.text())
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('Файл містить пошкоджений JSON.')
+    throw error
+  }
+  if (!isRecord(data) || data.format !== FORMAT || data.formatVersion !== 1
+      || !MODES.has(data.mode)) {
+    throw new Error('Формат або версія файлу не підтримується.')
+  }
+  if (typeof targetType !== 'string' || !targetType.trim() || data.schemeType !== targetType) {
+    throw new Error('Тип схеми у файлі відрізняється від типу відкритої схеми.')
+  }
+  const snapshot = validateSnapshot(data.snapshot)
+  return { ...data, snapshot: data.mode === 'copy' ? copySnapshot(snapshot) : snapshot }
+}
+
+export function downloadSchemeFile(data, title) {
+  const name = String(title || 'scheme')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, 100) || 'scheme'
+  const blob = new Blob([JSON.stringify(data)], { type: 'application/json' })
+  if (blob.size > MAX_BYTES) throw new Error('Розмір JSON перевищує 20 МіБ.')
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${name}${data.mode === 'copy' ? '-copy' : ''}.json`
+  document.body.appendChild(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+}
+
+===== FILE src/entities/scheme/model/schemeImportSlice.js =====
+import { COLLECTIONS } from './snapshotCollections'
+
+export function createSchemeImportSlice(set) {
+  return {
+    requiresManualSave: false,
+    replaceCanvasFromImport(snapshot) {
+      set({
+        ...Object.fromEntries(COLLECTIONS.map(key => [key, snapshot[key] ?? []])),
+        sheet: snapshot.sheet ?? null,
+        isDirty: true,
+        requiresManualSave: true,
+      })
+    },
+  }
+}
+
+===== FILE src/features/scheme-transfer/lib/createSchemeTransferController.js =====
+import { downloadSchemeFile, makeSchemeFile, readSchemeFile } from './schemeTransfer'
+
+export function createSchemeTransferController({
+  store,
+  buildSnapshot,
+  getContext,
+  validateForTarget,
+}) {
+  function assertSameTarget(captured) {
+    const current = getContext()
+    if (!current.canEdit || current.targetKey !== captured.targetKey
+        || current.schemeType !== captured.schemeType) {
+      throw new Error('Цільова схема змінилася або редагування недоступне.')
+    }
+    if (current.isSaving) throw new Error('Дочекайтеся завершення збереження.')
+  }
+
+  return {
+    exportFile(mode) {
+      const { schemeType, title, canExport } = getContext()
+      if (!canExport) throw new Error('Експорт цієї схеми недоступний.')
+      downloadSchemeFile(makeSchemeFile(buildSnapshot(), { schemeType, mode }), title)
+    },
+    async prepareImport(file) {
+      const target = getContext()
+      assertSameTarget(target)
+      const { mode, snapshot } = await readSchemeFile(file, target.schemeType)
+      await validateForTarget(snapshot, target)
+      assertSameTarget(target)
+      return { target, snapshot, mode, name: file.name }
+    },
+    applyImport(prepared) {
+      assertSameTarget(prepared.target)
+      store.getState().replaceCanvasFromImport(prepared.snapshot)
+    },
+  }
+}
+
+===== FILE src/features/scheme-transfer/ui/SchemeTransferActions.jsx =====
+'use client'
+
+import { useRef, useState } from 'react'
+import {
+  Alert, Button, Dialog, DialogActions, DialogContent,
+  DialogContentText, DialogTitle, Stack,
+} from '@mui/material'
+
+export default function SchemeTransferActions({ transfer, canEdit, canExport, isSaving }) {
+  const fileInput = useRef(null)
+  const [pending, setPending] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState(null)
+
+  function report(error) {
+    setFeedback({ severity: 'error', text: error.message || 'Операцію не виконано.' })
+  }
+
+  function download(mode) {
+    setFeedback(null)
+    try {
+      transfer.exportFile(mode)
+    } catch (error) {
+      report(error)
+    }
+  }
+
+  async function selectFile(event) {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) return
+    setBusy(true)
+    setFeedback(null)
+    try {
+      setPending(await transfer.prepareImport(file))
+    } catch (error) {
+      report(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function confirm() {
+    try {
+      transfer.applyImport(pending)
+      setFeedback({
+        severity: 'success',
+        text: 'Схему імпортовано. Натисніть «Зберегти схему», щоб записати зміни.',
+      })
+    } catch (error) {
+      report(error)
+    } finally {
+      setPending(null)
+    }
+  }
+
+  return (
+    <Stack spacing={1}>
+      <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
+        <Button disabled={!canExport} onClick={() => download('full')}>
+          Експорт JSON
+        </Button>
+        <Button disabled={!canEdit || busy || isSaving} onClick={() => fileInput.current?.click()}>
+          {busy ? 'Перевірка файлу…' : 'Імпорт JSON'}
+        </Button>
+        <Button disabled={!canExport} onClick={() => download('copy')}>
+          Копія схеми
+        </Button>
+        <input ref={fileInput} type="file" accept=".json,application/json"
+          hidden onChange={selectFile} />
+      </Stack>
+      {feedback && (
+        <Alert severity={feedback.severity} onClose={() => setFeedback(null)}>
+          {feedback.text}
+        </Alert>
+      )}
+      <Dialog open={Boolean(pending)} onClose={() => setPending(null)}
+        aria-labelledby="scheme-import-title">
+        <DialogTitle id="scheme-import-title">Замінити вміст схеми?</DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            Файл «{pending?.name}» замінить полотно, шапку аркуша й поточні
+            незбережені зміни. {pending?.mode === 'copy' &&
+              'Картки вузлів і ліній у копії порожні.'}
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button autoFocus onClick={() => setPending(null)}>Скасувати</Button>
+          <Button disabled={!canEdit || isSaving} onClick={confirm}>Замінити</Button>
+        </DialogActions>
+      </Dialog>
+    </Stack>
+  )
+}
+
+===== INTEGRATION =====
+
+2. useCanvasStore
+
+Додайте ...createSchemeImportSlice(set) до наявного create((set, get) => ({ ... })).
+Якщо шапка вимагає об’єкт, поставте штатну
+фабрику defaultSheet() замість null. У тому самому виклику set скиньте
+тимчасовий вибір, Transformer, відкриті картки, startAnchor і незавершений
+конектор відповідно до полів вашого store. Для ZVT за потреби проганяйте
+штатну реконструкцію на підготовлених даних ДО set, без проміжних записів.
+Скиньте requiresManualSave під час штатного відкриття іншої схеми.
+
+3. canvasController та шапка редактора
+
+Поруч із чинними діями в canvasController створіть один екземпляр:
+
+  export const schemeTransfer = createSchemeTransferController({
+    store: useCanvasStore,
+    buildSnapshot: () => canvasController.buildSnapshot(),
+    getContext: () => {
+      const state = useCanvasStore.getState()
+      return {
+        targetKey: JSON.stringify([state.docResourceId, state.docVersionId, state.pageId]),
+        schemeType: state.schemeType,
+        title: state.sheet?.title,
+        canEdit: state.canEdit && state.editorMode === 'edit',
+        canExport: state.canExport,
+        isSaving: state.isSaving,
+      }
+    },
+    validateForTarget: validateImportedSnapshotForTarget,
+  })
+
+Назви полів контексту тут приклад. Візьміть фактичні route IDs, поточний
+режим editor/viewer і доступ до документа з того самого джерела, що й
+чинна кнопка збереження. Для нової локальної схеми додайте в targetKey
+унікальний ключ сесії редагування. Через props кнопок передайте ті самі
+canEdit/canExport/isSaving реактивно з вашого store або useAuthStore.
+
+  <SchemeTransferActions transfer={schemeTransfer}
+    canEdit={canEdit} canExport={canExport} isSaving={isSaving} />
+
+buildSnapshot має бути синхронною функцією, що повертає чисті JSON-дані.
+Додайте туди всі колекції полотна й sheet, якщо вони ще відсутні. Зберігайте
+type, geometry, style, id і посилання на локальні об’єкти. Службові
+docResourceId, docVersionId і docObjectId вилучаються під час читання та
+експорту. Якщо такі поля вкладені у ваші зв’язки, спершу перетворіть ті
+зв’язки на локальні ключі. Якщо id глобально унікальний у БД, API на імпорт
+генерує записи для цільової версії та мапить локальні id на Oracle ID.
+Якщо перевидаєте локальні id, перепишіть конектори, anchors.nodeId,
+branches.attachedTo, zvt.branch_id, вкладення та всі решта посилань одним
+проходом за мапами. Не змінюйте id і посилання вибірково.
+
+Для карток використано elementData з попереднього пакета. Якщо старі
+карти зберігають title/name або прив’язки всередині data, додайте явне
+очищення цих шляхів у clearCard. Видаляйте лише бізнесові поля, які
+використовує форма або API. Перевірте, чи у вас function_id в edge є полем
+картки. Якщо так, додайте його до очищення. Штатний репозиторій при записі
+порожньої картки має очистити старі атрибути та зв’язки обладнання.
+
+4. Валідація перед підміною стану
+
+validateImportedSnapshotForTarget — адаптер до чинної моделі та API.
+Ось точка підключення. Назви функцій у прикладі відповідають операціям,
+які треба зв’язати з вашими реалізаціями:
+
+  async function validateImportedSnapshotForTarget(snapshot, target) {
+    validateExistingCanvasModel(snapshot)
+    validateAllowedGraphics(snapshot, target.schemeType)
+    const assetIds = collectSnapshotAssetIds(snapshot)
+    const equipmentIds = collectSnapshotEquipmentIds(snapshot)
+    if (assetIds.length || equipmentIds.length) {
+      await validateSnapshotReferences({ targetKey: target.targetKey, assetIds, equipmentIds })
+    }
+  }
+
+У validateExistingCanvasModel перевірте координати, обмеження чисел і
+залежності вашого формату: endpoints edges, branches.attachedTo, власника
+вкладення, parent для рядків таблиць. Базовий validateSnapshot у пакеті
+перевіряє edges/nodes, формат колекцій, start/end конекторів та branch_id.
+Якщо бібліотечні анкори живуть тільки в коді, додайте їх у snapshot або
+до перевірки кінців із вашого реєстру типів. Якщо конектор може мати
+вільний кінець чи посилатися на edge, змініть відповідну гілку
+validateSnapshot згідно з вашою моделлю.
+
+У validateAllowedGraphics звіряйте ключі з вашим реєстром компонентів та
+доступними графічними елементами підрозділів. Довільні URL зі snapshot
+не використовуйте для завантаження зображень. Діставайте байти чинним
+авторизованим способом за assetId. Для збору assetIds перевірте
+nodes типу imported-graphic, images, attachments і посилання на каталог.
+У серверній перевірці звіряйте права на цільову схему та кожне посилання.
+Повідомляйте, яких файлів або записів довідника бракує. Сервер повторює
+перевірку в штатному save endpoint незалежно від перевірки під час імпорту.
+
+5. Збереження та Oracle
+
+• Автозбереження пропускає роботу, поки requiresManualSave === true.
+  Перевіряйте прапорець також безпосередньо перед виконанням
+  відкладеного запиту. isSaving має охоплювати всі активні записи.
+• Після успішного ручного save очистьте requiresManualSave. Очищайте
+  isDirty лише для тієї самої редакторської ревізії, яку відправили, щоб
+  пізня відповідь не зняла ознаку з нових змін.
+• Ручне збереження бере ідентифікатори з відкритої чернетки. В одній
+  транзакції використайте штатний save для snapshot, індексованих
+  DOC_OBJECT, DOC_OBJECT_ATTRIBUTE, зв’язків і doc_assets_ref.
+  Видалення об’єктів і посилань виконуйте в межах цільової версії.
+• До Doc_version_page_meta записуйте title_block_json цільового аркуша.
+  Якщо sheet містить format_code, title, shift, page_number і Doc_resource
+  спільний між версіями, використайте чинний механізм підтвердження зміни
+  спільних полів. Імпорт додає їх до стану редактора.
+• У JSON байти зображень і вкладень замінені посиланнями assetId.
+  Відтворення через JSON розраховане на середовище зі спільним сховищем
+  доступних assetId. Для іншої БД потрібен ZIP зі snapshot.json і assets/,
+  завантаження файлів штатним API та мапінг нових assetId. Цей пакет
+  реалізує JSON-формат.
+
+6. Перевірка в редакторі
+
+1) Створіть вузол і лінію з обладнанням, з’єднанням, гілкою із ЗВТ,
+   довільним анкором і шапкою. Експортуйте та імпортуйте в іншу чернетку.
+   Перевірте всю графіку, шапку, картки й вкладення.
+2) Повторіть із «Копія схеми». Вузол і лінія мають порожні картки,
+   графіка і з’єднання працюють. Картки відкритого оригіналу заповнені.
+3) Перевірте пошкоджений JSON, інший тип схеми, відсутній анкор або файл.
+   Поточні дані мають зберегтися, а редактор показати повідомлення.
+4) Скасуйте заміну. Потім імпортуйте той самий файл повторно.
+   Після застосування перевірте автозбереження і виконайте ручний save.
+   Відкрийте цільову чернетку повторно та звірте snapshot і зв’язки в БД.

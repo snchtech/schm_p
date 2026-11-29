@@ -1,0 +1,1037 @@
+АЛЬБОМ СХЕМ — PNG, JPEG, SVG ЯК ВУЗЛИ З АНКОРАМИ
+Next.js / React Konva / MUI / Zustand / Express / Oracle 21
+JavaScript, без TypeScript
+
+Пакет інтеграції. Кожен блок FILE перенесіть в окремий файл.
+Використано такі контракти:
+• x/y — центр вузла в координатах аркуша, rotation — градуси.
+• useCanvasStore має nodes, anchors, connectors. Кінці конектора — start/end
+  із nodeId та anchorId. points у цьому пакеті — плоский масив проміжних
+  координат [x1,y1,...]. Якщо у вас там повний маршрут, адаптуйте getLinePoints.
+• Полотно зображень і конекторів використовує один простір аркуша під одним
+  viewport Group зі спільним pan/zoom. Координати Pointer у Konva відносні Stage.
+• assetId — незмінний ID байтів. Каталог та вузол посилаються на той самий asset.
+• Нижче серверний модуль має власні таблиці AG_*. Вони ізольовані від чинних
+  вкладень. Щоб повторно використати file_assets/doc_assets_ref, замініть SQL
+  репозиторію, зберігши незмінність файлу і прив'язку до версії документа.
+• У прикладах сервер використовує ES modules. Для CommonJS перетворіть імпорти.
+• Backend: npm install multer sharp jsdom oracledb
+• Frontend: npm install use-image jspdf svg2pdf.js
+  React Konva, MUI та Zustand уже є в проєкті.
+• Імпорт SVG підтримує статичні фігури, заливки, градієнти, маски та clipPath;
+  результати PDF залежать від конвертера. У CSS стилі, текст, use, зовнішні
+  ресурси та автоматичну анімацію цей імпортер не приймає. Текст у символі
+  попередньо переведіть у контури, стилі задайте атрибутами фігур.
+
+===== FILE frontend/importedGraphics/geometry.js =====
+export const IMAGE_TYPE = 'imported-graphic'
+
+export function localFromAnchor(node, anchor) {
+  const { width, height } = node
+  const sides = {
+    top: [anchor.t, 0], bottom: [anchor.t, 1],
+    left: [0, anchor.t], right: [1, anchor.t],
+  }
+  const uv = anchor.positionKind === 'image-uv'
+    ? [anchor.u, anchor.v]
+    : Object.hasOwn(sides, anchor.segmentId) ? sides[anchor.segmentId] : null
+  if (!uv || !uv.every(Number.isFinite)) return null
+  return { x: (uv[0] - 0.5) * width, y: (uv[1] - 0.5) * height }
+}
+
+export function worldFromLocal(node, { x, y }) {
+  const r = (node.rotation ?? 0) * Math.PI / 180
+  return {
+    x: node.x + x * Math.cos(r) - y * Math.sin(r),
+    y: node.y + x * Math.sin(r) + y * Math.cos(r),
+  }
+}
+
+export function uvFromLocal(node, point) {
+  if (!point || ![point.x, point.y, node.width, node.height].every(Number.isFinite) ||
+      node.width <= 0 || node.height <= 0) return null
+  const u = point.x / node.width + 0.5
+  const v = point.y / node.height + 0.5
+  const tolerance = 1e-8
+  if (u < -tolerance || u > 1 + tolerance || v < -tolerance || v > 1 + tolerance) {
+    return null
+  }
+  return { u: Math.min(1, Math.max(0, u)), v: Math.min(1, Math.max(0, v)) }
+}
+
+export function createEndpointResolver(nodes, anchors, legacyResolver) {
+  const nodeById = new Map(nodes.map(node => [node.id, node]))
+  const anchorById = new Map(anchors.map(anchor => [anchor.id, anchor]))
+  return endpoint => {
+    if (!endpoint) return null
+    const node = nodeById.get(endpoint.nodeId)
+    if (node?.type !== IMAGE_TYPE) return legacyResolver?.(endpoint) ?? null
+    const anchor = anchorById.get(endpoint.anchorId)
+    if (anchor?.parentId !== node.id) return null
+    const local = localFromAnchor(node, anchor)
+    return local && worldFromLocal(node, local)
+  }
+}
+
+export function getLinePoints(connector, resolveEndpoint) {
+  const start = resolveEndpoint(connector.start)
+  const end = resolveEndpoint(connector.end)
+  if (!start || !end) return null
+  return [start.x, start.y, ...(connector.points ?? []), end.x, end.y]
+}
+
+===== FILE frontend/importedGraphics/storeActions.js =====
+import { IMAGE_TYPE, uvFromLocal } from './geometry'
+
+export const imageNodeActions = (set, get) => ({
+  insertGraphic(item, point) {
+    const width = item.defaultWidth ?? 160
+    const node = {
+      id: crypto.randomUUID(), type: IMAGE_TYPE, catalogElementId: item.id,
+      assetId: item.assetId, x: point.x, y: point.y, rotation: 0,
+      width, height: width * item.height / item.width,
+    }
+    const anchors = (item.templateAnchors ?? []).map(({ u, v, label }) => ({
+      id: crypto.randomUUID(), parentId: node.id,
+      positionKind: 'image-uv', u, v, label,
+    }))
+    set(state => ({
+      nodes: [...state.nodes, node],
+      anchors: [...state.anchors, ...anchors],
+    }))
+    return node.id
+  },
+
+  patchGraphic(id, geometry) {
+    set(state => ({
+      nodes: state.nodes.map(node =>
+        node.id === id && node.type === IMAGE_TYPE ? { ...node, ...geometry } : node),
+    }))
+  },
+
+  addGraphicAnchor(nodeId, local) {
+    const node = get().nodes.find(item => item.id === nodeId && item.type === IMAGE_TYPE)
+    const uv = node && uvFromLocal(node, local)
+    if (!uv) return null
+    const id = crypto.randomUUID()
+    set(state => ({
+      anchors: [...state.anchors, { id, parentId: nodeId, positionKind: 'image-uv', ...uv }],
+    }))
+    return id
+  },
+
+  moveGraphicAnchor(anchorId, local) {
+    const anchor = get().anchors.find(item => item.id === anchorId)
+    const node = anchor && get().nodes.find(item =>
+      item.id === anchor.parentId && item.type === IMAGE_TYPE)
+    const uv = node && uvFromLocal(node, local)
+    if (!uv) return false
+    set(state => ({
+      anchors: state.anchors.map(item => item.id === anchorId
+        ? { ...item, positionKind: 'image-uv', ...uv }
+        : item),
+    }))
+    return true
+  },
+
+  removeGraphicAnchor(anchorId, removeConnected = false) {
+    const { anchors, connectors } = get()
+    if (!anchors.some(anchor => anchor.id === anchorId)) return false
+    const attached = connector =>
+      connector.start?.anchorId === anchorId || connector.end?.anchorId === anchorId
+    if (!removeConnected && connectors.some(attached)) return false
+    set({ anchors: anchors.filter(anchor => anchor.id !== anchorId),
+      connectors: connectors.filter(connector => !attached(connector)) })
+    return true
+  },
+})
+
+===== FILE frontend/importedGraphics/assetClient.js =====
+export function createGraphicsApi(base = '', authenticatedFetch = fetch) {
+  async function request(path, options) {
+    const result = await authenticatedFetch(base + path, options)
+    if (!result.ok) {
+      const error = await result.json().catch(() => ({}))
+      throw new Error(error.message ?? 'Запит завершився помилкою (' + result.status + ')')
+    }
+    return result
+  }
+  return {
+    list: async () => (await request('/graphics/catalog')).json(),
+    upload: async form => (await request('/graphics/catalog', {
+      method: 'POST', body: form,
+    })).json(),
+    asset: async (id, documentVersionId, signal) => {
+      const query = documentVersionId == null ? '' :
+        '?versionId=' + encodeURIComponent(documentVersionId)
+      const result = await request('/graphics/assets/' + encodeURIComponent(id) + query, { signal })
+      return result.blob()
+    },
+  }
+}
+
+===== FILE frontend/importedGraphics/ImageElement.jsx =====
+'use client'
+
+import { useEffect, useRef, useState } from 'react'
+import { Circle, Group, Image, Rect, Transformer } from 'react-konva'
+import useImage from 'use-image'
+import { localFromAnchor } from './geometry'
+
+function useAssetUrl(api, assetId, versionId) {
+  const [current, setCurrent] = useState(null)
+  useEffect(() => {
+    const abort = new AbortController()
+    let url
+    api.asset(assetId, versionId, abort.signal).then(blob => {
+      if (abort.signal.aborted) return
+      url = URL.createObjectURL(blob)
+      setCurrent({ assetId, versionId, url })
+    }).catch(() => {
+      if (!abort.signal.aborted) setCurrent({ assetId, versionId, url: undefined })
+    })
+    return () => {
+      abort.abort()
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [api, assetId, versionId])
+  return current?.assetId === assetId && current?.versionId === versionId
+    ? current.url : undefined
+}
+
+export default function ImageElement({
+  node, anchors, api, versionId, canEdit, selected, showAnchors,
+  placingAnchor, movingAnchorId, onSelect, onContextMenu, onAddAnchor,
+  onMoveAnchor, onAnchorClick, onPatch, onPreview,
+}) {
+  const group = useRef(null)
+  const transformer = useRef(null)
+  const url = useAssetUrl(api, node.assetId, versionId)
+  const [image] = useImage(url)
+  const editingAnchor = placingAnchor || movingAnchorId != null
+
+  useEffect(() => {
+    if (transformer.current && group.current) {
+      transformer.current.nodes([group.current])
+      transformer.current.forceUpdate()
+    }
+  }, [selected, canEdit, editingAnchor, node.width, node.height])
+
+  function geometry(target) {
+    return {
+      x: target.x(), y: target.y(), rotation: target.rotation(),
+      width: node.width * target.scaleX(), height: node.height * target.scaleY(),
+    }
+  }
+
+  function commit(event, resize) {
+    const next = geometry(event.target)
+    if (resize) event.target.scale({ x: 1, y: 1 })
+    onPatch(node.id, next)
+    onPreview?.(null)
+  }
+
+  return <>
+    <Group
+      ref={group} x={node.x} y={node.y} rotation={node.rotation ?? 0}
+      draggable={canEdit && !editingAnchor}
+      onClick={event => {
+        event.cancelBubble = true
+        if (canEdit && editingAnchor) {
+          const point = group.current.getRelativePointerPosition()
+          if (placingAnchor) onAddAnchor(node.id, point)
+          else onMoveAnchor(movingAnchorId, point)
+          return
+        }
+        onSelect(node.id)
+      }}
+      onContextMenu={event => {
+        event.evt.preventDefault()
+        event.cancelBubble = true
+        if (canEdit) onContextMenu(node.id, event.evt.clientX, event.evt.clientY)
+      }}
+      onDragMove={event => onPreview?.({ ...node, ...geometry(event.target) })}
+      onDragEnd={event => commit(event, false)}
+      onTransform={event => onPreview?.({ ...node, ...geometry(event.target) })}
+      onTransformEnd={event => commit(event, true)}
+    >
+      <Rect x={-node.width / 2} y={-node.height / 2} width={node.width}
+        height={node.height} fill={image ? 'rgba(0,0,0,0)' : '#e6edf2'}
+        stroke={image ? undefined : '#718096'} />
+      {image && <Image image={image} x={-node.width / 2} y={-node.height / 2}
+        width={node.width} height={node.height} listening={false} />}
+      {showAnchors && anchors.map(anchor => {
+        const point = localFromAnchor(node, anchor)
+        return point && <Circle key={anchor.id} {...point} radius={4}
+          fill="#2584d8" stroke="white" strokeWidth={1} listening={!editingAnchor}
+          onClick={event => {
+            event.cancelBubble = true
+            onAnchorClick?.(node.id, anchor.id)
+          }}
+          onContextMenu={event => {
+            event.evt.preventDefault()
+            event.cancelBubble = true
+            if (canEdit) onContextMenu(node.id, event.evt.clientX, event.evt.clientY, anchor.id)
+          }} />
+      })}
+    </Group>
+    {canEdit && selected && !editingAnchor && <Transformer ref={transformer}
+      keepRatio flipEnabled={false} ignoreStroke
+      enabledAnchors={['top-left', 'top-right', 'bottom-left', 'bottom-right']}
+      boundBoxFunc={(oldBox, newBox) =>
+        newBox.width < 8 || newBox.height < 8 ? oldBox : newBox} />}
+  </>
+}
+
+===== FILE frontend/importedGraphics/GraphicsPanel.jsx =====
+'use client'
+
+import { useEffect, useState } from 'react'
+import { Alert, Button, List, ListItemButton, ListItemText, Stack, TextField } from '@mui/material'
+
+export default function GraphicsPanel({ api, canPublish, onPick }) {
+  const [items, setItems] = useState([])
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    api.list().then(data => { if (active) setItems(data) })
+      .catch(err => { if (active) setError(err.message) })
+    return () => { active = false }
+  }, [api])
+
+  async function submit(event) {
+    event.preventDefault()
+    const form = event.currentTarget
+    setBusy(true)
+    setError('')
+    try {
+      const item = await api.upload(new FormData(form))
+      setItems(previous => [...previous, item])
+      form.reset()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <Stack spacing={1}>
+    {error && <Alert severity="error">{error}</Alert>}
+    {canPublish && <Stack component="form" onSubmit={submit} spacing={1}>
+      <TextField name="title" label="Назва елемента" required size="small" />
+      <input name="image" type="file" aria-label="Файл зображення"
+        accept="image/png,image/jpeg,image/svg+xml" required />
+      <Button type="submit" disabled={busy}>Додати до бібліотеки</Button>
+    </Stack>}
+    <List dense aria-label="Зображення в бібліотеці">
+      {items.map(item => <ListItemButton key={item.id} onClick={() => onPick(item)}>
+        <ListItemText primary={item.title} />
+      </ListItemButton>)}
+    </List>
+  </Stack>
+}
+
+===== FILE backend/graphics/schema.sql =====
+CREATE TABLE ag_asset (
+  id VARCHAR2(36) PRIMARY KEY,
+  sha256 CHAR(64) NOT NULL UNIQUE,
+  mime_type VARCHAR2(32) NOT NULL,
+  width NUMBER NOT NULL CHECK (width > 0),
+  height NUMBER NOT NULL CHECK (height > 0),
+  content BLOB NOT NULL
+);
+
+CREATE TABLE ag_catalog (
+  id VARCHAR2(36) PRIMARY KEY,
+  title VARCHAR2(160 CHAR) NOT NULL,
+  department_id VARCHAR2(100),
+  asset_id VARCHAR2(36) NOT NULL REFERENCES ag_asset(id),
+  default_width NUMBER DEFAULT 160 NOT NULL CHECK (default_width > 0),
+  template_json CLOB CHECK (template_json IS JSON),
+  active NUMBER(1) DEFAULT 1 NOT NULL CHECK (active IN (0,1))
+);
+CREATE INDEX ag_catalog_asset_ix ON ag_catalog(asset_id);
+
+-- Для вашої таблиці версій додайте FK на її фактичний PK.
+-- Тут ID версії передається як рядок. Узгодьте тип із наявною схемою Oracle.
+CREATE TABLE ag_version_asset (
+  version_id VARCHAR2(100) NOT NULL,
+  node_id VARCHAR2(100) NOT NULL,
+  asset_id VARCHAR2(36) NOT NULL REFERENCES ag_asset(id),
+  CONSTRAINT ag_version_asset_pk PRIMARY KEY (version_id, node_id)
+);
+CREATE INDEX ag_version_asset_ix ON ag_version_asset(asset_id, version_id);
+
+===== FILE backend/graphics/normalizeImage.js =====
+import sharp from 'sharp'
+import { JSDOM } from 'jsdom'
+
+const window = new JSDOM('').window
+const ns = 'http://www.w3.org/2000/svg'
+const tags = ['svg', 'g', 'defs', 'path', 'rect', 'circle', 'ellipse', 'line',
+  'polyline', 'polygon', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask']
+const attrs = ['xmlns', 'viewbox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
+  'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'id', 'transform', 'fill', 'stroke',
+  'fill-opacity', 'fill-rule', 'stroke-width', 'stroke-opacity', 'opacity',
+  'clip-rule', 'clip-path', 'mask', 'stroke-linecap', 'stroke-linejoin',
+  'stroke-dasharray', 'gradientunits', 'gradienttransform', 'offset', 'stop-color',
+  'stop-opacity', 'maskunits', 'maskcontentunits', 'clippathunits', 'fx', 'fy']
+const pixelLimit = 24_000_000
+
+function invalid(message) {
+  return Object.assign(new Error(message), { status: 422 })
+}
+
+export async function normalizeImage(buffer) {
+  const decoder = sharp(buffer, { limitInputPixels: pixelLimit })
+  const meta = await decoder.metadata().catch(() => null)
+  if (meta?.format === 'jpeg' || meta?.format === 'png') {
+    const { data, info } = await decoder.rotate().toBuffer({ resolveWithObject: true })
+      .catch(() => { throw invalid('Не вдалося декодувати зображення') })
+    return { bytes: data, mime: 'image/' + meta.format, width: info.width, height: info.height }
+  }
+
+  const xml = buffer.toString('utf8')
+  const withoutDeclaration = xml.replace(/^\uFEFF?<\?xml\s[^?]*\?>/, '')
+  if (/<!DOCTYPE|<!ENTITY|<\?/i.test(withoutDeclaration)) {
+    throw invalid('SVG містить непідтримувані декларації')
+  }
+  const parser = new window.DOMParser()
+  const source = parser.parseFromString(xml, 'image/svg+xml')
+  const root = source.documentElement
+  if (root.localName !== 'svg' || root.namespaceURI !== ns || source.querySelector('parsererror')) {
+    throw invalid('Підтримуються PNG, JPEG і коректний SVG')
+  }
+  const elements = [root, ...root.querySelectorAll('*')]
+  if (elements.length > 5000) throw invalid('SVG містить забагато елементів')
+  const ids = new Set()
+  for (const element of elements) {
+    if (element.namespaceURI !== ns || !tags.includes(element.localName.toLowerCase())) {
+      throw invalid('Непідтримуваний SVG-елемент: ' + element.localName)
+    }
+    for (const attribute of element.attributes) {
+      const name = attribute.name.toLowerCase()
+      const namespaceDeclaration = name === 'xmlns' && attribute.value === ns
+      if (!attrs.includes(name) || (attribute.namespaceURI && !namespaceDeclaration)) {
+        throw invalid('Непідтримуваний SVG-атрибут: ' + name)
+      }
+      if (['fill', 'stroke', 'clip-path', 'mask'].includes(name) &&
+          /[()\\]/.test(attribute.value) &&
+          !/^url\(#[A-Za-z_][\w.-]*\)$|^rgba?\([\d.,%\s]+\)$/i.test(attribute.value)) {
+        throw invalid('Непідтримуване посилання або колір у SVG')
+      }
+    }
+    const id = element.getAttribute('id')
+    if (id != null) {
+      if (!/^[A-Za-z_][\w.-]*$/.test(id) || ids.has(id)) throw invalid('Некоректний SVG ID')
+      ids.add(id)
+    }
+  }
+
+  const viewBox = root.getAttribute('viewBox')?.trim()
+  const box = viewBox ? viewBox.split(/[\s,]+/).map(Number) : [
+    0, 0, Number(root.getAttribute('width')?.replace(/px$/, '')),
+    Number(root.getAttribute('height')?.replace(/px$/, '')),
+  ]
+  const [, , width, height] = box
+  if (box.length !== 4 || !box.every(Number.isFinite) || width <= 0 || height <= 0 ||
+      width * height > pixelLimit || width > 12000 || height > 12000) {
+    throw invalid('SVG потребує коректного viewBox або розмірів у px')
+  }
+  root.setAttribute('viewBox', box.join(' '))
+  root.setAttribute('width', String(width))
+  root.setAttribute('height', String(height))
+  const serializer = new window.XMLSerializer()
+  // Після перевірки всіх елементів та атрибутів серіалізуємо лише корінь.
+  const clean = serializer.serializeToString(root)
+  return { bytes: Buffer.from(clean), mime: 'image/svg+xml', width, height }
+}
+
+===== FILE backend/graphics/repository.js =====
+import { createHash, randomUUID } from 'node:crypto'
+import oracledb from 'oracledb'
+
+const rows = { outFormat: oracledb.OUT_FORMAT_OBJECT }
+const fields = `c.id "id", c.title "title", c.asset_id "assetId",
+  c.default_width "defaultWidth", a.width "width", a.height "height",
+  c.template_json "templateJson"`
+const catalogFrom = ' FROM ag_catalog c JOIN ag_asset a ON a.id = c.asset_id '
+const canUse = '(c.department_id IS NULL OR c.department_id = :departmentId OR :seeAll = 1)'
+const catalogRows = {
+  ...rows,
+  fetchTypeHandler: metadata => metadata.name === 'templateJson'
+    ? { type: oracledb.STRING } : undefined,
+}
+
+function toItem({ templateJson, ...row }) {
+  return { ...row, templateAnchors: templateJson ? JSON.parse(templateJson) : [] }
+}
+
+export async function listCatalog(conn, scope) {
+  const result = await conn.execute(
+    'SELECT ' + fields + catalogFrom + 'WHERE c.active = 1 AND ' + canUse + ' ORDER BY c.title',
+    scope, catalogRows)
+  return result.rows.map(toItem)
+}
+
+export async function createCatalogItem(conn, title, departmentId, image, templateAnchors) {
+  const hash = createHash('sha256').update(image.bytes).digest('hex')
+  const lookup = () => conn.execute('SELECT id FROM ag_asset WHERE sha256 = :hash', { hash })
+  let assetId = (await lookup()).rows[0]?.[0]
+  if (!assetId) {
+    assetId = randomUUID()
+    try {
+      await conn.execute(`INSERT INTO ag_asset (id, sha256, mime_type, width, height, content)
+        VALUES (:id, :hash, :mime, :width, :height, :content)`, {
+        id: assetId, hash, mime: image.mime, width: image.width, height: image.height,
+        content: { val: image.bytes, type: oracledb.BLOB },
+      })
+    } catch (error) {
+      if (error.errorNum !== 1) throw error
+      assetId = (await lookup()).rows[0]?.[0]
+      if (!assetId) throw error
+    }
+  }
+  const id = randomUUID()
+  await conn.execute(`INSERT INTO ag_catalog (id, title, department_id, asset_id, template_json)
+    VALUES (:id, :title, :departmentId, :assetId, :templateJson)`, {
+    id, title, departmentId, assetId,
+    templateJson: { val: JSON.stringify(templateAnchors), type: oracledb.CLOB },
+  })
+  return { id, title, assetId, width: image.width, height: image.height,
+    defaultWidth: 160, templateAnchors }
+}
+
+export async function canReadAsset(conn, assetId, scope, authorizedVersionId) {
+  if (authorizedVersionId != null) {
+    const result = await conn.execute(`SELECT 1 FROM ag_version_asset
+      WHERE version_id = :versionId AND asset_id = :assetId FETCH FIRST 1 ROW ONLY`,
+    { versionId: String(authorizedVersionId), assetId })
+    if (result.rows.length) return true
+  }
+  const result = await conn.execute(`SELECT 1 FROM ag_catalog c
+    WHERE c.asset_id = :assetId AND c.active = 1 AND ` + canUse + ' FETCH FIRST 1 ROW ONLY',
+  { assetId, ...scope })
+  return Boolean(result.rows.length)
+}
+
+export async function readAsset(conn, assetId) {
+  const result = await conn.execute(
+    'SELECT mime_type "mime", content "bytes" FROM ag_asset WHERE id = :assetId', { assetId },
+    { ...rows, fetchTypeHandler: metadata => metadata.name === 'bytes'
+      ? { type: oracledb.BUFFER } : undefined })
+  return result.rows[0]
+}
+
+export async function syncGraphicReferences(conn, versionId, imageNodes) {
+  const id = String(versionId)
+  await conn.execute('DELETE FROM ag_version_asset WHERE version_id = :id', { id })
+  if (!imageNodes.length) return
+  await conn.executeMany(`INSERT INTO ag_version_asset (version_id, node_id, asset_id)
+    VALUES (:versionId, :nodeId, :assetId)`,
+  imageNodes.map(node => ({ versionId: id, nodeId: node.id, assetId: node.assetId })),
+  { bindDefs: {
+    versionId: { type: oracledb.STRING, maxSize: 100 },
+    nodeId: { type: oracledb.STRING, maxSize: 100 },
+    assetId: { type: oracledb.STRING, maxSize: 36 },
+  } })
+}
+
+===== FILE backend/graphics/router.js =====
+import { Router } from 'express'
+import multer from 'multer'
+import { normalizeImage } from './normalizeImage.js'
+import { canReadAsset, createCatalogItem, listCatalog, readAsset } from './repository.js'
+
+const upload = multer({ storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 2 } })
+const route = handler => (req, res, next) => Promise.resolve(handler(req, res)).catch(next)
+
+export function graphicError(message, status = 422) {
+  return Object.assign(new Error(message), { status })
+}
+
+export function isUnit(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 1
+}
+
+function parseTemplates(raw) {
+  let result
+  try { result = raw == null ? [] : JSON.parse(raw) }
+  catch { throw graphicError('Некоректний JSON анкорів каталогу') }
+  if (!Array.isArray(result) || !result.every(item =>
+    item && isUnit(item.u) && isUnit(item.v) &&
+    (item.label == null || typeof item.label === 'string' && item.label.length <= 160))) {
+    throw graphicError('Некоректні анкори каталогу')
+  }
+  return result.map(({ u, v, label }) => ({ u, v, label }))
+}
+
+export function createGraphicsRouter({
+  pool, requireUser, requirePublishGraphics, getScope, canReadVersion,
+}) {
+  const router = Router()
+  router.use(requireUser)
+
+  router.get('/catalog', route(async (req, res) => {
+    const conn = await pool.getConnection()
+    try { res.json(await listCatalog(conn, getScope(req))) }
+    finally { await conn.close() }
+  }))
+
+  router.post('/catalog', requirePublishGraphics, upload.single('image'), route(async (req, res) => {
+    const title = String(req.body.title ?? '').trim()
+    if (!title || title.length > 160 || !req.file) throw graphicError('Вкажіть назву і файл')
+    const templates = parseTemplates(req.body.templateAnchors)
+    const image = await normalizeImage(req.file.buffer)
+    const conn = await pool.getConnection()
+    try {
+      // Підрозділ береться з авторизації, а не з multipart.
+      const item = await createCatalogItem(conn, title, getScope(req).departmentId, image, templates)
+      await conn.commit()
+      res.status(201).json(item)
+    } catch (error) {
+      await conn.rollback()
+      throw error
+    } finally { await conn.close() }
+  }))
+
+  router.get('/assets/:id', route(async (req, res) => {
+    const versionId = typeof req.query.versionId === 'string' ? req.query.versionId : null
+    const authorizedVersion = versionId && await canReadVersion(req, versionId) ? versionId : null
+    const conn = await pool.getConnection()
+    try {
+      if (!await canReadAsset(conn, req.params.id, getScope(req), authorizedVersion)) {
+        throw graphicError('Зображення недоступне', 404)
+      }
+      const asset = await readAsset(conn, req.params.id)
+      if (!asset) throw graphicError('Зображення недоступне', 404)
+      res.set({
+        'Content-Type': asset.mime, 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'Cache-Control': 'private, no-cache',
+      }).send(asset.bytes)
+    } finally { await conn.close() }
+  }))
+
+  router.use((error, req, res, next) => {
+    if (error instanceof multer.MulterError) {
+      return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400)
+        .json({ message: 'Файл завеликий або форма має некоректні поля' })
+    }
+    if (error.status) return res.status(error.status).json({ message: error.message })
+    return next(error)
+  })
+  return router
+}
+
+===== FILE backend/graphics/saveIntegration.js =====
+import { canReadAsset, syncGraphicReferences } from './repository.js'
+import { graphicError, isUnit } from './router.js'
+
+function validId(value, length = 100) {
+  return typeof value === 'string' && value.length > 0 && value.length <= length
+}
+
+export async function saveGraphicReferences(conn, {
+  snapshot, versionId, scope, readableSourceVersionId = null,
+}) {
+  const imageNodes = (snapshot.nodes ?? []).filter(node => node.type === 'imported-graphic')
+  const images = new Map(imageNodes.map(node => [node.id, node]))
+  const anchors = new Map()
+  if (images.size !== imageNodes.length) throw graphicError('Повторний ID вузла')
+  for (const node of imageNodes) {
+    if (!validId(node.id) || !validId(node.assetId, 36) ||
+        ![node.x, node.y, node.width, node.height, node.rotation ?? 0].every(Number.isFinite) ||
+        node.width <= 0 || node.height <= 0) throw graphicError('Некоректна геометрія зображення')
+  }
+  for (const anchor of snapshot.anchors ?? []) {
+    if (anchors.has(anchor.id)) throw graphicError('Повторний ID анкора')
+    anchors.set(anchor.id, anchor)
+    if (!images.has(anchor.parentId)) continue
+    const validPosition = anchor.positionKind === 'image-uv'
+      ? isUnit(anchor.u) && isUnit(anchor.v)
+      : ['top', 'right', 'bottom', 'left'].includes(anchor.segmentId) && isUnit(anchor.t)
+    if (!validId(anchor.id) || !validPosition) throw graphicError('Некоректна позиція анкора')
+  }
+  for (const connector of snapshot.connectors ?? []) {
+    for (const endpoint of [connector.start, connector.end]) {
+      const anchor = anchors.get(endpoint?.anchorId)
+      if (images.has(endpoint?.nodeId) || images.has(anchor?.parentId)) {
+        if (!anchor || anchor.parentId !== endpoint.nodeId) {
+          throw graphicError('Кінець конектора посилається на чужий або відсутній анкор')
+        }
+      }
+    }
+  }
+
+  // Перевірте доступ до джерела в сервісі ДО передачі його ID сюди.
+  for (const assetId of new Set(imageNodes.map(node => node.assetId))) {
+    const existing = await canReadAsset(conn, assetId, scope, versionId)
+    const fromSource = !existing && readableSourceVersionId != null &&
+      await canReadAsset(conn, assetId, scope, readableSourceVersionId)
+    if (!existing && !fromSource) throw graphicError('Немає доступу до зображення', 403)
+  }
+  await syncGraphicReferences(conn, versionId, imageNodes)
+}
+
+===== FILE frontend/importedGraphics/ImageNodesLayer.jsx =====
+'use client'
+
+import { useMemo, useState } from 'react'
+import { Menu, MenuItem } from '@mui/material'
+import { Line } from 'react-konva'
+import ImageElement from './ImageElement'
+import { createEndpointResolver, getLinePoints, IMAGE_TYPE } from './geometry'
+
+// HTML-меню має залишатися за межами Stage. Цей hook викликається в редакторі,
+// а його результат розміщується у двох місцях відповідно до типу компонента.
+export function useImageNodesLayer({
+  useCanvasStore, api, versionId, canEdit, connecting, selectedId,
+  onSelect, onAnchorClick, legacyResolver,
+}) {
+  const nodes = useCanvasStore(state => state.nodes)
+  const anchors = useCanvasStore(state => state.anchors)
+  const connectors = useCanvasStore(state => state.connectors)
+  const patch = useCanvasStore(state => state.patchGraphic)
+  const add = useCanvasStore(state => state.addGraphicAnchor)
+  const move = useCanvasStore(state => state.moveGraphicAnchor)
+  const remove = useCanvasStore(state => state.removeGraphicAnchor)
+  const [preview, setPreview] = useState(null)
+  const [menu, setMenu] = useState(null)
+  const [placement, setPlacement] = useState(null)
+
+  const imageIds = useMemo(() => new Set(nodes.filter(node =>
+    node.type === IMAGE_TYPE).map(node => node.id)), [nodes])
+  const byParent = useMemo(() => {
+    const map = new Map()
+    for (const anchor of anchors) {
+      if (!map.has(anchor.parentId)) map.set(anchor.parentId, [])
+      map.get(anchor.parentId).push(anchor)
+    }
+    return map
+  }, [anchors])
+  const previewNodes = preview ? nodes.map(node => node.id === preview.id ? preview : node) : nodes
+  const resolveEndpoint = createEndpointResolver(previewNodes, anchors, legacyResolver)
+  const isImageConnector = connector =>
+    imageIds.has(connector.start?.nodeId) || imageIds.has(connector.end?.nodeId)
+
+  function openMenu(nodeId, left, top, anchorId = null) {
+    onSelect(nodeId)
+    setMenu({ nodeId, left, top, anchorId })
+  }
+
+  function choosePlacement(anchorId = null) {
+    setPlacement({ nodeId: menu.nodeId, anchorId })
+    setMenu(null)
+  }
+
+  function removeFromMenu() {
+    const id = menu.anchorId
+    if (!remove(id) && window.confirm('Видалити анкор разом із підключеними конекторами?')) {
+      remove(id, true)
+    }
+    setMenu(null)
+  }
+
+  return {
+    isImageConnector,
+    cancelPlacement: () => setPlacement(null),
+    lines: connectors.filter(isImageConnector).map(connector => {
+      const points = getLinePoints(connector, resolveEndpoint)
+      return points && <Line key={connector.id} points={points}
+        stroke={connector.stroke ?? '#172331'} strokeWidth={connector.strokeWidth ?? 2}
+        listening={false} />
+    }),
+    elements: nodes.filter(node => imageIds.has(node.id)).map(node => {
+      const activePlacement = placement?.nodeId === node.id ? placement : null
+      return <ImageElement key={node.id} node={node} anchors={byParent.get(node.id) ?? []}
+        api={api} versionId={versionId} canEdit={canEdit} selected={selectedId === node.id}
+        showAnchors={connecting || selectedId === node.id}
+        placingAnchor={Boolean(activePlacement && !activePlacement.anchorId)}
+        movingAnchorId={activePlacement?.anchorId}
+        onSelect={onSelect} onContextMenu={openMenu} onAnchorClick={onAnchorClick}
+        onPatch={patch} onPreview={setPreview}
+        onAddAnchor={(id, point) => { if (add(id, point)) setPlacement(null) }}
+        onMoveAnchor={(id, point) => { if (move(id, point)) setPlacement(null) }} />
+    }),
+    menu: <Menu open={Boolean(menu && canEdit)} onClose={() => setMenu(null)}
+      anchorReference="anchorPosition"
+      anchorPosition={menu ? { left: menu.left, top: menu.top } : undefined}>
+      {menu?.anchorId ? [
+        <MenuItem key="move" onClick={() => choosePlacement(menu.anchorId)}>Перемістити анкор</MenuItem>,
+        <MenuItem key="delete" onClick={removeFromMenu}>Видалити анкор</MenuItem>,
+      ] : <MenuItem onClick={() => choosePlacement()}>Додати анкорну точку</MenuItem>}
+    </Menu>,
+  }
+}
+
+===== FILE frontend/importedGraphics/exportDiagram.js =====
+import { createEndpointResolver, getLinePoints, IMAGE_TYPE } from './geometry'
+
+const ns = 'http://www.w3.org/2000/svg'
+
+function element(doc, name, attrs) {
+  const result = doc.createElementNS(ns, name)
+  for (const [key, value] of Object.entries(attrs)) result.setAttribute(key, String(value))
+  return result
+}
+
+function asDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}
+
+function prependIds(svg, prefix) {
+  const ids = new Map()
+  for (const item of [svg, ...svg.querySelectorAll('[id]')]) {
+    const id = item.getAttribute('id')
+    if (!id) continue
+    ids.set(id, prefix + id)
+    item.setAttribute('id', prefix + id)
+  }
+  for (const item of [svg, ...svg.querySelectorAll('*')]) {
+    for (const attr of ['fill', 'stroke', 'mask', 'clip-path']) {
+      const value = item.getAttribute(attr)
+      const id = value?.match(/^url\(#([^)]+)\)$/i)?.[1]
+      if (id && ids.has(id)) item.setAttribute(attr, 'url(#' + ids.get(id) + ')')
+    }
+  }
+}
+
+export async function buildDiagramSvg({
+  snapshot, page, api, versionId, legacyResolver,
+  drawExisting, drawPaper,
+}) {
+  const doc = document.implementation.createDocument(ns, 'svg', null)
+  const root = doc.documentElement
+  root.setAttribute('viewBox', `0 0 ${page.width} ${page.height}`)
+  root.setAttribute('width', page.width)
+  root.setAttribute('height', page.height)
+  drawPaper?.(doc, root, page, snapshot)
+
+  const nodes = snapshot.nodes ?? []
+  const imageNodes = nodes.filter(node => node.type === IMAGE_TYPE)
+  const imageIds = new Set(imageNodes.map(node => node.id))
+  const assets = new Map()
+  const ids = [...new Set(imageNodes.map(node => node.assetId))]
+  // Пакети з обмеженою паралельністю. Кожен унікальний файл читається один раз.
+  for (let i = 0; i < ids.length; i += 4) {
+    await Promise.all(ids.slice(i, i + 4).map(async id => {
+      const blob = await api.asset(id, versionId)
+      assets.set(id, blob.type.split(';')[0] === 'image/svg+xml'
+        ? { svg: await blob.text() } : { dataUrl: await asDataUrl(blob) })
+    }))
+  }
+
+  const connectors = snapshot.connectors ?? []
+  const hasImage = connector =>
+    imageIds.has(connector.start?.nodeId) || imageIds.has(connector.end?.nodeId)
+  const legacySnapshot = { ...snapshot, nodes: nodes.filter(node => !imageIds.has(node.id)),
+    anchors: (snapshot.anchors ?? []).filter(anchor => !imageIds.has(anchor.parentId)),
+    connectors: connectors.filter(connector => !hasImage(connector)) }
+  drawExisting(doc, root, legacySnapshot)
+
+  const resolve = createEndpointResolver(nodes, snapshot.anchors ?? [], legacyResolver)
+  for (const connector of connectors.filter(hasImage)) {
+    const points = getLinePoints(connector, resolve)
+    if (!points) throw new Error('Неможливо відновити конектор ' + connector.id)
+    root.append(element(doc, 'polyline', {
+      points: points.join(' '), fill: 'none', stroke: connector.stroke ?? '#172331',
+      'stroke-width': connector.strokeWidth ?? 2,
+    }))
+  }
+
+  imageNodes.forEach((node, index) => {
+    const asset = assets.get(node.assetId)
+    const group = element(doc, 'g', {
+      transform: `translate(${node.x} ${node.y}) rotate(${node.rotation ?? 0})`,
+    })
+    const frame = { x: -node.width / 2, y: -node.height / 2,
+      width: node.width, height: node.height, preserveAspectRatio: 'none' }
+    if (asset.svg) {
+      const source = new DOMParser().parseFromString(asset.svg, 'image/svg+xml').documentElement
+      if (source.localName !== 'svg') throw new Error('Некоректний SVG ресурсу')
+      const child = doc.importNode(source, true)
+      prependIds(child, 'ag-export-' + index + '-')
+      for (const [key, value] of Object.entries(frame)) child.setAttribute(key, String(value))
+      group.append(child)
+    } else {
+      group.append(element(doc, 'image', { ...frame, href: asset.dataUrl }))
+    }
+    root.append(group)
+  })
+  return root
+}
+
+export async function downloadSvg(options, filename = 'scheme.svg') {
+  const root = await buildDiagramSvg(options)
+  const blob = new Blob([new XMLSerializer().serializeToString(root)], { type: 'image/svg+xml' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export async function downloadPdf(options, filename = 'scheme.pdf', font) {
+  const { jsPDF } = await import('jspdf')
+  await import('svg2pdf.js')
+  const svg = await buildDiagramSvg(options)
+  // Конвертер читає SVG із браузерного DOM, де доступні обчислені стилі.
+  const container = document.createElement('div')
+  container.style.cssText = 'position:fixed;left:-100000px;top:0;pointer-events:none'
+  const visibleSvg = document.importNode(svg, true)
+  container.append(visibleSvg)
+  document.body.append(container)
+  try {
+    const { widthMm, heightMm } = options.page
+    if (!(widthMm > 0 && heightMm > 0)) throw new Error('Вкажіть формат аркуша у мм')
+    const pdf = new jsPDF({
+      unit: 'mm', format: [widthMm, heightMm],
+      orientation: widthMm > heightMm ? 'landscape' : 'portrait',
+    })
+    if (font) {
+      pdf.addFileToVFS(font.filename, font.base64)
+      pdf.addFont(font.filename, font.family, 'normal')
+      visibleSvg.setAttribute('font-family', font.family)
+    }
+    await pdf.svg(visibleSvg, { x: 0, y: 0, width: widthMm, height: heightMm })
+    pdf.save(filename)
+  } finally {
+    container.remove()
+  }
+}
+
+===== ІНТЕГРАЦІЯ З «АЛЬБОМОМ СХЕМ» =====
+
+1. useCanvasStore. Додайте ...imageNodeActions(set, get) до об'єкта
+   наявного create((set, get) => ({ ... })). Залиште єдині collections.
+   Для undo/redo обгорніть ці actions вашим наявним способом запису історії.
+   При видаленні вузла використовуйте чинну операцію cascade або видаліть
+   одним set вузол, його anchors і всі connectors до нього.
+
+2. Ініціалізація редактора. Створіть api через useMemo, щоб посилання було
+   стабільним. Передайте ваш fetch, який додає токен і повертає Response.
+   Для multipart цей fetch має пропускати ручне встановлення Content-Type.
+
+   const graphicsApi = useMemo(() => createGraphicsApi('/api', authenticatedFetch), [])
+   const graphics = useImageNodesLayer({
+     useCanvasStore, api: graphicsApi, versionId, canEdit: isEditorMode,
+     connecting: isAddingConnector, selectedId, onSelect: setSelectedId,
+     onAnchorClick: (nodeId, anchorId) =>
+       canvasController.handleAnchorClick({ nodeId, anchorId }),
+     legacyResolver: resolveExistingNodeEndpoint,
+   })
+
+   • Під тим самим viewport Group з pan/zoom виведіть graphics.lines,
+     graphics.elements і чинні вузли. У чинному циклі вузлів пропускайте
+     imported-graphic. У циклі конекторів пропускайте graphics.isImageConnector.
+     Якщо у вас вже є власний рендерер/маршрутизатор ліній, використайте
+     createEndpointResolver для його кінців і приберіть graphics.lines із JSX.
+     Зразок Line малює ламану через збережені проміжні точки.
+   • graphics.menu розмістіть поруч зі Stage в HTML. Escape та клік по
+     фону можуть викликати graphics.cancelPlacement().
+   • GraphicsPanel розмістіть у панелі каталогу. У onPick поставте на
+     очікування вибраний item, а наступний клік по полотну перетворіть на
+     координати аркуша через viewportRef.current.getRelativePointerPosition().
+     Або вставляйте одразу в центр видимої області, перевівши його в координати
+     аркуша. Виклик вставки:
+       useCanvasStore.getState().insertGraphic(item, worldPoint)
+   • Для чинних onDoubleClick, картки вузла, видалення та режиму перегляду
+     зареєструйте imported-graphic у відповідних обробниках. Інформаційна
+     картка відкривається за node.id, так само як для інших вузлів.
+   • GraphicsPanel публікує файли. Шаблонні точки можна передати як поле
+     multipart templateAnchors, JSON-масив [{u,v,label}]. Редактор шаблонів
+     у каталозі можна побудувати на тих самих діях з окремим збереженням.
+
+3. Express. Виконайте DDL. Приклад підключення до чинного API:
+
+   app.use('/api/graphics', createGraphicsRouter({
+     pool,
+     requireUser: authenticate,
+     requirePublishGraphics: authorizePublishGraphics,
+     getScope: req => ({
+       departmentId: req.user.departmentId == null ? null : String(req.user.departmentId),
+       seeAll: req.user.canSeeAllGraphics ? 1 : 0,
+     }),
+     canReadVersion: (req, id) => accessService.canReadVersion(req.user, id),
+   }))
+
+   Імена authenticate, authorizePublishGraphics і accessService замініть
+   фактичними middleware й сервісом. getScope повертає тільки два зазначені
+   поля. Якщо у користувача може бути кілька підрозділів, переведіть SQL-фільтр
+   на вашу таблицю членства. Публікацію зі scope.departmentId = null дозволяйте
+   лише ролі, яка має право наповнювати загальний каталог.
+
+4. Snapshot і транзакція. У canvasController додайте nodes, anchors і
+   connectors до вашого buildSnapshot, якщо якась із колекцій ще відсутня.
+   При відкритті відновіть усі три одним set. Для старих snapshots
+   використовуйте snapshot.anchors ?? [] і чинний fallback для старих вузлів.
+
+   // Усередині чинної транзакції пакетного збереження, після блокування/
+   // резервування рядка версії та перевірки права редагування.
+   await saveGraphicReferences(conn, {
+     snapshot, versionId: lockedVersionId, scope,
+     readableSourceVersionId: verifiedSourceVersionId,
+   })
+   await snapshotRepository.save(conn, lockedVersionId, snapshot)
+   // Далі ваші індексовані об'єкти та один commit на весь save.
+
+   Рядок версії блокуйте перед синхронізацією посилань. Для копіювання
+   stable -> draft передайте перевірений ID stable. Для затвердження, яке
+   створює новий ID версії, скопіюйте посилання в тій самій транзакції.
+   Для затвердження зі збереженням ID версії посилання вже належать їй.
+   Очищення файлів має враховувати каталог та всі draft/stable/history refs.
+
+5. Експорт. Викликайте downloadSvg(options) / downloadPdf(options, filename, font)
+   із тією самою схемою, що повертає buildSnapshot. Приклад page для A4:
+   { width: 1123, height: 794, widthMm: 297, heightMm: 210 }.
+   Фактичні width/height беріть із геометрії вашого аркуша. Зберігайте однакове
+   співвідношення сторін у координатах аркуша та фізичних мм.
+   drawPaper(doc, root, page, snapshot) додає рамку і шапку.
+   drawExisting(doc, root, legacySnapshot) підключає SVG-рендерер чинних
+   графічних компонентів, текстів і ліній. Якщо такого модуля в проєкті немає,
+   для кожного існуючого типу додайте SVG-представлення його фігур. React Konva
+   компонент не може автоматично дати векторний SVG. Наприклад, якщо circle
+   має центр x/y і radius, SVG для нього будується так:
+
+   const circle = doc.createElementNS('http://www.w3.org/2000/svg', 'circle')
+   circle.setAttribute('cx', node.x)
+   circle.setAttribute('cy', node.y)
+   circle.setAttribute('r', node.radius)
+   circle.setAttribute('fill', node.fill ?? 'none')
+   circle.setAttribute('stroke', node.stroke ?? '#172331')
+   root.append(circle)
+
+   legacyResolver для експорту має обчислювати координати з того ж snapshot,
+   який передано в export. Якщо потрібен порядок шарів між старими та новими
+   типами, збирайте SVG через спільний упорядкований список команд малювання.
+   Для PDF із кирилицею передайте font: { filename, family, base64 } для TTF
+   і використайте ту саму family у drawPaper/drawExisting. Для жирного стилю
+   зареєструйте також відповідне накреслення.
+   Маски, градієнти та вкладені SVG перевірте на реальних кресленнях у вибраній
+   версії конвертера. Якщо конкретний SVG у PDF відображається інакше,
+   підготуйте для нього PNG-варіант для PDF і передайте його як image/png,
+   залишивши SVG у каталозі й у SVG-експорті.
+
+===== ПЕРЕВІРКА ПІСЛЯ ПІДКЛЮЧЕННЯ =====
+• Завантажити PNG із прозорістю, JPEG із EXIF-поворотом і статичний SVG.
+• Двічі вставити той самий файл. Додати 4+ анкорів і з'єднати різні екземпляри.
+• Перевірити клік із zoom 50%, 100%, 200% і зміщенням viewport. При зміні
+  zoom u/v в snapshot залишаються незмінними.
+• Перетягнути, повернути й масштабувати один вузол. Кінець конектора має йти
+  за ним і під час руху, і після завершення. Перемістити анкор без зміни ID.
+• Зберегти, відкрити draft знову, затвердити й перевірити stable та history.
+• Відкрити експортований SVG офлайн. Порівняти з PDF, включно з шапкою,
+  прозорістю, поворотом і точками підключення.
+• Перевірити завантаження файлу із незнайомої версії та іншого підрозділу.

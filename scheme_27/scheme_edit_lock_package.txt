@@ -1,0 +1,892 @@
+АЛЬБОМ СХЕМ
+Один редактор на схему
+Oracle 21 · Express · Next.js · Zustand · Konva · MUI · JavaScript
+
+1. ПОВЕДІНКА
+
+«Редагувати» відкриває маршрут редактора. Цей маршрут отримує блокування
+через API, завантажує чернетку і лише тоді вмикає редагування Konva.
+Прямий URL проходить той самий шлях. «Переглянути» відкриває чинний
+маршрут читання за наявності права перегляду.
+
+Якщо схема зайнята, користувач бачить «Цю схему зараз редагує Олена Коваль».
+Кнопки діалогу дають змогу перейти до перегляду або повторити запит.
+Кожна вкладка має свою сесію. Друга вкладка того самого користувача
+також одержує повідомлення про зайнятість. Поновлення відбувається
+кожні 30 секунд. Строк дії становить 120 секунд. Вихід з редактора
+звільняє блокування. Якщо вкладка аварійно закрилась, діє строк спливу.
+
+При втраті блокування полотно залишається на екрані в режимі читання.
+Локальні зміни можна експортувати вашим наявним експортом JSON. Повторне
+отримання дозволяє продовжити локальну роботу лише з тією самою ревізією.
+Якщо ревізія змінилася, спочатку експортуйте локальні зміни і відкрийте
+актуальну чернетку заново. Копію JSON можна перевірити через ваш імпорт.
+
+Ключ блокування — DOC_RESOURCE.ID. Один ключ охоплює stable, draft та
+операції над версіями цієї схеми. Нижче припускається числовий PK ID.
+Звірте PK, його тип, структуру req.user, маршрути й SQL існуючих
+репозиторіїв перед інтеграцією. Функції-адаптери передаються явно.
+
+2. МІГРАЦІЯ ORACLE
+=== BEGIN 001_doc_edit_lock.sql ===
+ALTER TABLE DOC_RESOURCE ADD (
+    EDIT_REVISION NUMBER(18,0) DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE DOC_EDIT_LOCK (
+    DOC_RESOURCE_ID NUMBER NOT NULL,
+    USER_ID VARCHAR2(128 CHAR) NOT NULL,
+    DISPLAY_NAME VARCHAR2(256 CHAR) NOT NULL,
+    LOCK_TOKEN VARCHAR2(64 BYTE) NOT NULL,
+    ACQUIRED_AT TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    EXPIRES_AT TIMESTAMP(6) WITH TIME ZONE NOT NULL,
+    CONSTRAINT PK_DOC_EDIT_LOCK PRIMARY KEY (DOC_RESOURCE_ID),
+    CONSTRAINT FK_DOC_EDIT_LOCK_RESOURCE FOREIGN KEY (DOC_RESOURCE_ID)
+        REFERENCES DOC_RESOURCE (ID) ON DELETE CASCADE
+);
+=== END ===
+
+EDIT_REVISION змінюється після кожного запису, який впливає на стан
+редактора. Число передається клієнту десятковим рядком. Ім’я у таблиці —
+знімок імені з авторизованого профілю на момент входу в редактор.
+Зміни схеми та збільшення ревізії комітяться разом.
+
+3. EXPRESS / ORACLE
+
+Файли нижче використовують CommonJS. Передайте ваш DBManager через
+withTransaction(work), із контрактом розділу 3.1. Якщо він уже підтримує
+цей контракт, використайте його. Усі репозиторії в callback отримують
+те саме з’єднання. Вимкніть autoCommit на цих операціях.
+
+3.1. Адаптер транзакції, якщо потрібен
+=== BEGIN withTransaction.cjs ===
+function makeWithTransaction(pool, logger = console) {
+    return async function withTransaction(work) {
+        const connection = await pool.getConnection();
+
+        try {
+            const result = await work(connection);
+            await connection.commit();
+            return result;
+        } catch (error) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                logger.error('Oracle rollback failed', rollbackError);
+            }
+            throw error;
+        } finally {
+            try {
+                await connection.close();
+            } catch (closeError) {
+                logger.error('Oracle connection close failed', closeError);
+            }
+        }
+    };
+}
+
+module.exports = { makeWithTransaction };
+=== END ===
+
+3.2. Репозиторій
+=== BEGIN editLockRepository.cjs ===
+const oracledb = require('oracledb');
+
+const queryOptions = {
+    autoCommit: false,
+    outFormat: oracledb.OUT_FORMAT_OBJECT,
+};
+const writeOptions = { autoCommit: false };
+
+async function lockResource(connection, id) {
+    const result = await connection.execute(
+        `SELECT ID FROM DOC_RESOURCE
+          WHERE ID = :id FOR UPDATE WAIT 3`,
+        { id }, queryOptions
+    );
+    return result.rows.length > 0;
+}
+
+async function findActive(connection, id) {
+    const result = await connection.execute(
+        `SELECT USER_ID, DISPLAY_NAME, LOCK_TOKEN,
+                 TO_CHAR(SYS_EXTRACT_UTC(EXPIRES_AT),
+                         'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS EXPIRES_ISO,
+                 TO_CHAR(SYS_EXTRACT_UTC(SYSTIMESTAMP),
+                         'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS NOW_ISO
+            FROM DOC_EDIT_LOCK
+           WHERE DOC_RESOURCE_ID = :id AND EXPIRES_AT > SYSTIMESTAMP`,
+        { id }, queryOptions
+    );
+    return result.rows[0];
+}
+
+async function remove(connection, id) {
+    await connection.execute(
+        'DELETE FROM DOC_EDIT_LOCK WHERE DOC_RESOURCE_ID = :id',
+        { id }, writeOptions
+    );
+}
+
+async function insert(connection, { id, userId, name, token }) {
+    await connection.execute(
+        `INSERT INTO DOC_EDIT_LOCK
+            (DOC_RESOURCE_ID, USER_ID, DISPLAY_NAME, LOCK_TOKEN, ACQUIRED_AT, EXPIRES_AT)
+          VALUES (:id, :userId, :name, :token, SYSTIMESTAMP,
+                  SYSTIMESTAMP + INTERVAL '120' SECOND)`,
+        { id, userId, name, token }, writeOptions
+    );
+}
+
+async function renew(connection, { id, userId, token }) {
+    const result = await connection.execute(
+        `UPDATE DOC_EDIT_LOCK
+            SET EXPIRES_AT = SYSTIMESTAMP + INTERVAL '120' SECOND
+          WHERE DOC_RESOURCE_ID = :id
+            AND USER_ID = :userId AND LOCK_TOKEN = :token
+            AND EXPIRES_AT > SYSTIMESTAMP`,
+        { id, userId, token }, writeOptions
+    );
+    return result.rowsAffected === 1;
+}
+
+async function release(connection, { id, userId, token }) {
+    await connection.execute(
+        `DELETE FROM DOC_EDIT_LOCK WHERE DOC_RESOURCE_ID = :id
+           AND USER_ID = :userId AND LOCK_TOKEN = :token`,
+        { id, userId, token }, writeOptions
+    );
+}
+
+async function readRevision(connection, id) {
+    const result = await connection.execute(
+        "SELECT TO_CHAR(EDIT_REVISION, 'FM9999999999999999990') AS REV FROM DOC_RESOURCE WHERE ID = :id",
+        { id }, queryOptions
+    );
+    return result.rows[0].REV;
+}
+
+async function bumpRevision(connection, id) {
+    await connection.execute(
+        'UPDATE DOC_RESOURCE SET EDIT_REVISION = EDIT_REVISION + 1 WHERE ID = :id',
+        { id }, writeOptions
+    );
+    return readRevision(connection, id);
+}
+
+module.exports = {
+    lockResource, findActive, remove, insert, renew, release,
+    readRevision, bumpRevision,
+};
+=== END ===
+
+3.3. Сервіс
+=== BEGIN editLockService.cjs ===
+const { randomBytes } = require('node:crypto');
+const repository = require('./editLockRepository.cjs');
+
+function httpError(status, code, details = {}) {
+    return Object.assign(new Error(code), { status, code, details });
+}
+
+function leaseResponse(row) {
+    if (!row) throw httpError(409, 'EDIT_LOCK_LOST');
+    return {
+        token: row.LOCK_TOKEN,
+        expiresAt: row.EXPIRES_ISO,
+        remainingMs: Date.parse(row.EXPIRES_ISO) - Date.parse(row.NOW_ISO),
+    };
+}
+
+function makeEditLockService({ withTransaction, assertCanEdit }) {
+    // assertCanEdit(connection, { user, id, operation }) перевіряє ваші
+    // ролі, підрозділ, тип схеми і права на конкретну операцію.
+    async function inResourceTransaction(context, operation, work) {
+        try {
+            return await withTransaction(async (connection) => {
+                if (!await repository.lockResource(connection, context.id)) {
+                    if (operation === 'release') return;
+                    throw httpError(404, 'SCHEME_NOT_FOUND');
+                }
+                // Звільнення дозволено власнику токена навіть після відкликання ролі.
+                if (operation !== 'release') {
+                    await assertCanEdit(connection, { ...context, operation });
+                }
+                return work(connection);
+            });
+        } catch (error) {
+            if (error.errorNum === 30006 || error.errorNum === 54) {
+                throw httpError(503, 'SCHEME_BUSY');
+            }
+            throw error;
+        }
+    }
+
+    async function requireActive(connection, { id, userId, token }) {
+        const row = await repository.findActive(connection, id);
+        if (!row || row.USER_ID !== userId || row.LOCK_TOKEN !== token) {
+            throw httpError(409, 'EDIT_LOCK_LOST');
+        }
+    }
+
+    return {
+        acquire(context) {
+            return inResourceTransaction(context, 'acquire', async (connection) => {
+                const active = await repository.findActive(connection, context.id);
+                if (active) {
+                    throw httpError(409, 'SCHEME_LOCKED', {
+                        lockedBy: { displayName: active.DISPLAY_NAME },
+                    });
+                }
+
+                const token = randomBytes(32).toString('hex');
+                await repository.remove(connection, context.id);
+                await repository.insert(connection, { ...context, token });
+                return leaseResponse(await repository.findActive(connection, context.id));
+            });
+        },
+
+        renew(context) {
+            return inResourceTransaction(context, 'renew', async (connection) => {
+                if (!await repository.renew(connection, context)) {
+                    throw httpError(409, 'EDIT_LOCK_LOST');
+                }
+                return leaseResponse(await repository.findActive(connection, context.id));
+            });
+        },
+
+        release(context) {
+            return inResourceTransaction(context, 'release', (connection) =>
+                repository.release(connection, context)
+            );
+        },
+
+        read(context, load) {
+            return inResourceTransaction(context, 'read-draft', async (connection) => {
+                await requireActive(connection, context);
+                const draft = await load(connection);
+                const revision = await repository.readRevision(connection, context.id);
+                return { draft, revision };
+            });
+        },
+
+        write(context, operation, write) {
+            return inResourceTransaction(context, operation, async (connection) => {
+                await requireActive(connection, context);
+                const revision = await repository.readRevision(connection, context.id);
+                if (revision !== context.expectedRevision) {
+                    throw httpError(409, 'SCHEME_REVISION_CONFLICT');
+                }
+
+                const result = await write(connection);
+                return {
+                    result,
+                    revision: await repository.bumpRevision(connection, context.id),
+                };
+            });
+        },
+    };
+}
+
+module.exports = { makeEditLockService, httpError };
+=== END ===
+
+3.4. Маршрути і підключення існуючого save
+=== BEGIN schemeEditRoutes.cjs ===
+const { Router } = require('express');
+const { httpError } = require('./editLockService.cjs');
+
+function getContext(req, { withToken = false, withRevision = false } = {}) {
+    const id = Number(req.params.id);
+    if (!/^[1-9][0-9]*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
+        throw httpError(400, 'INVALID_SCHEME_ID');
+    }
+    if (req.user?.id == null) throw httpError(401, 'UNAUTHENTICATED');
+
+    const userId = String(req.user.id);
+    const name = String(req.user.displayName || req.user.username || userId)
+        .trim().slice(0, 256) || userId;
+    const context = { id, userId, name, user: req.user };
+
+    if (withToken) {
+        context.token = req.get('X-Edit-Lock-Token');
+        if (!/^[a-f0-9]{64}$/.test(context.token ?? '')) {
+            throw httpError(409, 'EDIT_LOCK_LOST');
+        }
+    }
+    if (withRevision) {
+        context.expectedRevision = req.body?.expectedRevision;
+        if (typeof context.expectedRevision !== 'string' ||
+            !/^(0|[1-9][0-9]{0,17})$/.test(context.expectedRevision)) {
+            throw httpError(400, 'INVALID_SCHEME_REVISION');
+        }
+    }
+
+    return context;
+}
+
+function route(work) {
+    return async (req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            await work(req, res);
+        } catch (error) {
+            if (error.details && Number.isInteger(error.status)) {
+                if (error.status === 503) res.set('Retry-After', '3');
+                return res.status(error.status).json({ code: error.code, ...error.details });
+            }
+            return next(error);
+        }
+    };
+}
+
+function makeSchemeEditRoutes({ auth, lockService, drafts }) {
+    const router = Router();
+    const token = { withToken: true };
+    const writeOptions = { withToken: true, withRevision: true };
+
+    router.post('/:id/edit-lock', auth, route(async (req, res) => {
+        res.status(201).json(await lockService.acquire(getContext(req)));
+    }));
+
+    router.put('/:id/edit-lock', auth, route(async (req, res) => {
+        res.json(await lockService.renew(getContext(req, token)));
+    }));
+
+    router.delete('/:id/edit-lock', auth, route(async (req, res) => {
+        await lockService.release(getContext(req, token));
+        res.status(204).end();
+    }));
+
+    router.get('/:id/edit-draft', auth, route(async (req, res) => {
+        const context = getContext(req, token);
+        res.json(await lockService.read(context, (connection) =>
+            drafts.load(connection, context.id)
+        ));
+    }));
+
+    router.put('/:id/draft', auth, route(async (req, res) => {
+        const context = getContext(req, writeOptions);
+        // Адаптер валідації не записує до БД.
+        const payload = await drafts.validate(req.body?.draft);
+        res.json(await lockService.write(context, 'save-draft', (connection) =>
+            drafts.save(connection, context.id, payload)
+        ));
+    }));
+
+    return router;
+}
+
+module.exports = { makeSchemeEditRoutes, getContext, route };
+=== END ===
+
+Приклад тіла наявного маршруту шапки, в тому самому router.
+saveTitleBlock тут — ваш чинний DB-адаптер, підключений до модуля.
+
+  router.put('/:id/title-block', auth, route(async (req, res) => {
+      const context = getContext(req, { withToken: true, withRevision: true });
+      const titleBlock = await validateTitleBlock(req.body?.titleBlock);
+      res.json(await lockService.write(context, 'save-title-block', (connection) =>
+          saveTitleBlock(connection, context.id, titleBlock)
+      ));
+  }));
+
+
+Підключення в app.js після JSON parser з вашим чинним лімітом snapshot:
+
+  const { makeEditLockService } = require('./editLockService.cjs');
+  const { makeSchemeEditRoutes } = require('./schemeEditRoutes.cjs');
+  const lockService = makeEditLockService({
+      withTransaction: (work) => dbManager.withTransaction(work),
+      assertCanEdit,
+  });
+  app.use('/api/schemes', makeSchemeEditRoutes({
+      auth: authenticateAccessToken,
+      lockService,
+      drafts: { load: loadDraft, validate: validateDraft, save: saveDraft },
+  }));
+
+Що перенести з чинного коду:
+
+  async function saveDraft(connection, resourceId, draft) {
+      const versionId = await draftRepository.getOrCreate(connection, resourceId);
+      await snapshotRepository.save(connection, versionId, draft.snapshot);
+      await objectsRepository.saveBatch(connection, versionId, draft.objects);
+      // Якщо шапка входить у цей batch, запишіть її на цьому ж connection.
+      return { versionId };
+  }
+
+Назви репозиторіїв і форма payload у цьому блоці ілюстративні. Залиште
+ваш чинний алгоритм запису й передайте connection на всі його рівні.
+loadDraft читатиме поточну чернетку, а за її відсутності — вихідний
+stable або порожню схему. Поверніть звичайний JSON, прочитавши CLOB
+у межах callback, поки з’єднання відкрите. Якщо завантаження тривале,
+винесіть важкі обчислення та читання окремих бінарних файлів за межі
+транзакції. validateDraft може відповідати 400/422 через ваш обробник.
+
+У чинних маршрутах запису шапки, об’єктів, прикріплень та імпорту
+у БД викликайте той самий lockService.write. Використовуйте resourceId
+з перевіреного маршруту або резолвіть його через versionId на сервері,
+а належність версії/об’єкта перевіряйте в транзакції. Клієнт передає
+ревізію, яку одержав після останнього запису, у кожен наступний запис.
+Імпорт тільки в локальне полотно потребує guard у UI, а запис імпорту
+в БД проходить звичайне захищене збереження.
+
+Затвердження, видалення чи інша службова операція, що змінює схему,
+має брати той самий рядок DOC_RESOURCE першою дією транзакції. Якщо
+операцію виконує чинний редактор, використайте lockService.write з
+окремою перевіркою права на відповідну дію. Якщо затверджує інший
+працівник без відкриття редактора, у його сервісі під тим самим
+FOR UPDATE перевірте findActive і відмовте при активному блокуванні,
+потім виконайте затвердження і bumpRevision в одній транзакції.
+Видалення ресурсу використовує той самий порядок і каскадний FK.
+
+Замініть старий незахищений маршрут збереження або додайте в нього
+таку саму перевірку. Це стосується також записів з APEX, якщо вони
+змінюють ці дані. Транзакційні callback не викликають commit/rollback
+самостійно. Записи з однаковою очікуваною ревізією серіалізуються
+через DOC_RESOURCE і другий запит отримує конфлікт. Після спливу
+блокування вже розпочатий захищений save може завершитися, бо
+наступний acquire очікує звільнення рядка DOC_RESOURCE.
+
+Якщо браузер звертається напряму до іншого DNS, додайте
+X-Edit-Lock-Token до дозволених заголовків CORS для вашого фронтенду.
+Через Next.js proxy передавайте заголовок і статуси API без замін.
+Токен тримайте в пам’яті вкладки. Не додавайте його до URL, snapshot,
+persist Zustand, логів чи WebSocket-подій. Помилка 503 означає, що
+транзакція для схеми ще триває. Повторення виконується окремим запитом.
+
+4. NEXT.JS / ZUSTAND / KONVA
+
+4.1. У наявному useCanvasStore додайте поля та селектор.
+=== BEGIN editLockStore.js ===
+export const editLockInitial = {
+    schemeId: null,
+    status: 'idle',
+    lockedBy: null,
+    saving: false,
+};
+
+export function createEditLockSlice(set) {
+    return {
+        editLock: editLockInitial,
+        setEditLock: (editLock) => set({ editLock }),
+    };
+}
+
+export function selectCanEdit(state, schemeId) {
+    return state.editLock.schemeId === String(schemeId) &&
+        state.editLock.status === 'active';
+}
+=== END ===
+
+У вашому create((set, get) => ({ ... })) додайте
+...createEditLockSlice(set). Виключіть editLock із persist, якщо він
+увімкнений. Службові поля editLock не включайте до snapshot.
+
+4.2. Клієнт API
+=== BEGIN schemeEditApi.js ===
+export function createSchemeEditApi({ getAccessToken, baseUrl = '/api' }) {
+    return async function request(path, { method = 'GET', token, body, keepalive } = {}) {
+        const accessToken = await getAccessToken();
+        const headers = {};
+        if (accessToken) headers.Authorization = 'Bearer ' + accessToken;
+        if (token) headers['X-Edit-Lock-Token'] = token;
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+        const response = await fetch(baseUrl + path, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+            cache: 'no-store',
+            keepalive,
+            signal: AbortSignal.timeout(15000),
+        });
+
+        if (response.status === 204) return;
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw Object.assign(new Error(data?.code || 'REQUEST_FAILED'), {
+                status: response.status,
+                code: data?.code,
+                lockedBy: data?.lockedBy,
+            });
+        }
+        if (!data) throw new Error('INVALID_API_RESPONSE');
+        return data;
+    };
+}
+=== END ===
+
+Підключіть getAccessToken до чинного useAuthStore або викладіть такий
+самий контракт через customfetch. Якщо авторизація через cookie, збережіть ваш чинний CSRF-захист.
+При використанні proxy звірте
+baseUrl і маршрут. Для запису великих схем узгодьте таймаут із
+поточним API; таймаут клієнта не скасовує вже розпочатий коміт Oracle.
+
+4.3. Сесія у lib поруч з canvasController
+=== BEGIN createSchemeEditSession.js ===
+export function createSchemeEditSession({ schemeId, request, publish, applyDraft,
+    previousRevision }) {
+    const base = '/schemes/' + encodeURIComponent(schemeId);
+    const lockPath = base + '/edit-lock';
+    let state = { schemeId: String(schemeId), status: 'loading', lockedBy: null, saving: false };
+    let token;
+    let revision = previousRevision;
+    let stopped = false;
+    let deadline = 0;
+    let wallDeadline = 0;
+    let renewTimer;
+    let expiryTimer;
+    let renewalInFlight = false;
+
+    function update(patch) {
+        state = { ...state, ...patch };
+        if (!stopped) publish(state);
+    }
+
+    function stopTimers() {
+        clearTimeout(renewTimer);
+        clearTimeout(expiryTimer);
+    }
+
+    function lose(status = 'lost') {
+        stopTimers();
+        update({ status });
+    }
+
+    function setDeadline(data, startedAt) {
+        // Віднімаємо час у дорозі через відлік з початку запиту.
+        // Порівняння не залежить від різниці між годинниками БД і браузера.
+        deadline = startedAt.monotonic + data.remainingMs;
+        wallDeadline = startedAt.wall + data.remainingMs;
+        clearTimeout(expiryTimer);
+        expiryTimer = setTimeout(() => lose(), Math.max(0, deadline - performance.now()));
+    }
+
+    function checkActive() {
+        if (stopped || state.status !== 'active') return false;
+        if (performance.now() < deadline && Date.now() < wallDeadline) return true;
+        lose();
+        return false;
+    }
+
+    function scheduleRenew(delay = 30000) {
+        clearTimeout(renewTimer);
+        renewTimer = setTimeout(renew, delay);
+    }
+
+    async function renew() {
+        if (!checkActive() || renewalInFlight) return;
+        renewalInFlight = true;
+        let delay = 30000;
+        try {
+            const startedAt = { monotonic: performance.now(), wall: Date.now() };
+            const data = await request(lockPath, { method: 'PUT', token });
+            if (checkActive()) setDeadline(data, startedAt);
+        } catch (error) {
+            if (error.code === 'EDIT_LOCK_LOST' || [401, 403, 404].includes(error.status)) {
+                lose();
+            } else {
+                delay = 5000;
+            }
+        } finally {
+            renewalInFlight = false;
+            if (checkActive()) scheduleRenew(delay);
+        }
+    }
+
+    async function release() {
+        if (!token) return;
+        const currentToken = token;
+        token = undefined;
+        try {
+            await request(lockPath, { method: 'DELETE', token: currentToken, keepalive: true });
+        } catch {
+            // При розриві мережі або закритті вкладки діє EXPIRES_AT.
+        }
+    }
+
+    async function start() {
+        if (stopped) return;
+        update({});
+        try {
+            const startedAt = { monotonic: performance.now(), wall: Date.now() };
+            const data = await request(lockPath, { method: 'POST' });
+            token = data.token;
+            if (stopped) return await release();
+            setDeadline(data, startedAt);
+            const loaded = await request(base + '/edit-draft', { token });
+            if (stopped) return;
+            if (state.status !== 'loading' ||
+                performance.now() >= deadline || Date.now() >= wallDeadline) {
+                lose();
+                return await release();
+            }
+            if (revision !== undefined && revision !== loaded.revision) {
+                lose('conflict');
+                return await release();
+            }
+            if (revision === undefined) applyDraft(loaded.draft);
+            revision = loaded.revision;
+            update({ status: 'active' });
+            scheduleRenew();
+        } catch (error) {
+            stopTimers();
+            if (!stopped) {
+                if (error.code === 'SCHEME_LOCKED') {
+                    update({ status: 'locked', lockedBy: error.lockedBy?.displayName });
+                } else if (error.code === 'EDIT_LOCK_LOST') {
+                    lose();
+                } else if ([401, 403].includes(error.status)) {
+                    update({ status: 'forbidden' });
+                } else {
+                    update({ status: 'error' });
+                }
+            }
+            await release();
+        }
+    }
+
+    async function write(path, body) {
+        if (!checkActive() || state.saving) {
+            throw new Error('Запис зараз недоступний');
+        }
+        update({ saving: true });
+        try {
+            const data = await request(path, {
+                method: 'PUT',
+                token,
+                body: { ...body, expectedRevision: revision },
+            });
+            revision = data.revision;
+            return data.result;
+        } catch (error) {
+            if (error.code === 'SCHEME_REVISION_CONFLICT') {
+                lose('conflict');
+                await release();
+            } else if (error.code === 'EDIT_LOCK_LOST' || [401, 403, 404].includes(error.status)) {
+                lose();
+                await release();
+            }
+            throw error;
+        } finally {
+            update({ saving: false });
+        }
+    }
+
+    function stop() {
+        stopped = true;
+        stopTimers();
+        return release();
+    }
+
+    return {
+        start,
+        stop,
+        checkActive,
+        getRevision: () => revision,
+        saveDraft: (draft) => write(base + '/draft', { draft }),
+        saveTitleBlock: (titleBlock) => write(base + '/title-block', { titleBlock }),
+    };
+}
+=== END ===
+
+saveTitleBlock активуйте після підключення вашого PUT /:id/title-block
+до lockService.write. Використовуйте той самий екземпляр сесії, щоб
+збереження шапки й полотна використовували спільну поточну ревізію.
+Для будь-якої помилки мережі під час запису залиште dirty-стан. Якщо
+сервер уже встиг записати дані, наступна спроба з попередньою ревізією
+отримає конфлікт і збереже локальні зміни для експорту.
+
+4.4. Інтеграція рівня редактора
+=== BEGIN useSchemeEditSession.js ===
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createSchemeEditSession } from './createSchemeEditSession';
+import { editLockInitial } from './editLockStore';
+
+export function useSchemeEditSession({ schemeId, request, store, applyDraft }) {
+    const current = useRef(null);
+    const previousCleanup = useRef(Promise.resolve());
+    const [attempt, setAttempt] = useState({ count: 0, revision: undefined });
+
+    useEffect(() => {
+        const session = createSchemeEditSession({
+            schemeId, request, applyDraft,
+            previousRevision: attempt.revision,
+            publish: (editLock) => store.getState().setEditLock(editLock),
+        });
+        current.current = session;
+
+        const start = previousCleanup.current.then(() => session.start());
+        const verify = () => session.checkActive();
+        const leave = (event) => {
+            // BFCache може відновити той самий екземпляр редактора.
+            if (!event.persisted) void session.stop();
+        };
+        document.addEventListener('visibilitychange', verify);
+        window.addEventListener('pageshow', verify);
+        window.addEventListener('pagehide', leave);
+
+        return () => {
+            document.removeEventListener('visibilitychange', verify);
+            window.removeEventListener('pageshow', verify);
+            window.removeEventListener('pagehide', leave);
+            const release = session.stop();
+            previousCleanup.current = Promise.allSettled([start, release]);
+            if (current.current === session) {
+                current.current = null;
+                store.getState().setEditLock(editLockInitial);
+            }
+        };
+    }, [schemeId, request, store, applyDraft, attempt]);
+
+    const retry = useCallback(() => {
+        const state = store.getState().editLock;
+        if (state.saving || !['locked', 'lost', 'error'].includes(state.status)) return;
+        const revision = current.current?.getRevision();
+        setAttempt((value) => ({ count: value.count + 1, revision }));
+    }, [store]);
+
+    const canMutate = useCallback(() => current.current?.checkActive() === true, []);
+
+    const saveDraft = useCallback((draft) => {
+        if (!current.current) return Promise.reject(new Error('Редактор не готовий'));
+        return current.current.saveDraft(draft);
+    }, []);
+
+    const saveTitleBlock = useCallback((titleBlock) => {
+        if (!current.current) return Promise.reject(new Error('Редактор не готовий'));
+        return current.current.saveTitleBlock(titleBlock);
+    }, []);
+
+    return { retry, canMutate, saveDraft, saveTitleBlock };
+}
+=== END ===
+
+У маршруті редактора використовуйте <SchemeEditor key={String(schemeId)}
+schemeId={schemeId} ... />. Це скидає спроби попередньої схеми.
+Створіть request один раз у модулі або useMemo, а applyDraft —
+через useCallback. applyDraft синхронно викликає наявний метод
+гідратації полотна і встановлює базу для dirty-стану. Під час повторного
+захоплення з тією самою ревізією сесія залишає локальне полотно.
+
+У SchemeEditor:
+
+  const editLock = useCanvasStore((state) => state.editLock);
+  const canEdit = useCanvasStore((state) => selectCanEdit(state, schemeId));
+  const session = useSchemeEditSession({
+      schemeId, request, store: useCanvasStore, applyDraft,
+  });
+
+Передайте canEdit у canvas і заголовок через ваш наявний перемикач
+editor/viewer. До завантаження чернетки показуйте стан завантаження
+на маршруті редактора. Після втрати права залишайте завантажене
+полотно. Якщо useCanvasStore глобальний, використайте ваш наявний
+reset при виході зі схеми, після підтвердження виходу з dirty-станом.
+Перехід до перегляду або вихід з редактора виконуйте через ваш чинний
+захист від втрати незбережених змін.
+
+4.5. Точки в canvasController і Konva
+
+Додайте виклик session.canMutate() перед усіма мутаціями полотна:
+onDragEnd, onTransformEnd, delete, paste, undo/redo, додавання анкорів,
+ZVT, редагування інформаційної картки й шапки, імпорт JSON. Передайте
+цей guard із редактора до функцій canvasController через ваші чинні
+обробники. На кожному Konva Group задайте draggable={canEdit}.
+Показуйте Transformer тільки коли canEdit. Якщо право спливло під
+час drag/transform, відновіть позицію/scale/rotation вузла зі store
+або скасуйте активну взаємодію через ваші Konva refs. Перегляд картки,
+zoom і pan лишаються доступними в режимі читання.
+
+У чинному обробнику «Зберегти»:
+
+  async function handleSave() {
+      if (!session.canMutate()) return;
+
+      // buildDraftPayload викликає ваш builder snapshot та batch індексації.
+      const { payload, localChangeId } = canvasController.buildDraftPayload();
+      try {
+          await session.saveDraft(payload);
+          // Якщо користувач продовжив редагувати під час save, ці зміни dirty.
+          canvasController.markSavedThrough(localChangeId);
+      } catch (error) {
+          showSaveError(error);
+      }
+  }
+
+buildDraftPayload і markSavedThrough — точки інтеграції з наявним
+canvasController. Якщо dirty-стан у вас булевий, додайте локальний
+лічильник змін або блокуйте мутації протягом save. localChangeId
+живе на клієнті окремо від EDIT_REVISION. Для окремого збереження
+шапки викликайте session.saveTitleBlock з обробника SchemeInfoLayer.
+
+4.6. MUI-діалог для зайнятої схеми
+=== BEGIN SchemeLockDialog.jsx ===
+'use client';
+
+import Button from '@mui/material/Button';
+import Dialog from '@mui/material/Dialog';
+import DialogActions from '@mui/material/DialogActions';
+import DialogContent from '@mui/material/DialogContent';
+import DialogContentText from '@mui/material/DialogContentText';
+import DialogTitle from '@mui/material/DialogTitle';
+
+export function SchemeLockDialog({ editLock, onView, onRetry }) {
+    return (
+        <Dialog open={editLock.status === 'locked'} aria-labelledby="scheme-lock-title">
+            <DialogTitle id="scheme-lock-title">Схема зайнята</DialogTitle>
+            <DialogContent>
+                <DialogContentText>
+                    Цю схему зараз редагує {editLock.lockedBy || 'інший користувач'}.
+                </DialogContentText>
+            </DialogContent>
+            <DialogActions>
+                <Button onClick={onView}>Переглянути</Button>
+                <Button onClick={onRetry} variant="contained">Спробувати ще раз</Button>
+            </DialogActions>
+        </Dialog>
+    );
+}
+=== END ===
+
+Передайте onView як перехід до вашого viewer-маршруту після перевірки
+dirty-стану, onRetry — session.retry. Для втрати права показуйте
+MUI Alert над полотном із кнопкою «Спробувати ще раз» та наявною
+кнопкою «Експорт JSON». Для conflict покажіть «Схема змінилася на
+сервері. Експортуйте локальні зміни й відкрийте актуальну чернетку».
+Для forbidden покажіть відмову, для error — помилку відкриття і
+повтор. Для loading показуйте прогрес. «Зберегти» має бути disabled
+при !canEdit або editLock.saving. Використовуйте чинний показ режиму
+перегляду в заголовку.
+
+5. ПЕРЕВІРКА ПІСЛЯ ПІДКЛЮЧЕННЯ
+
+1) Одночасно відкрийте ту саму схему з двох авторизованих сесій.
+   Очікується один 201 і один 409 SCHEME_LOCKED з іменем.
+2) Відкрийте другу вкладку з тим самим акаунтом. Перевірте зайнятість,
+   прямий URL редактора, перегляд і незалежне редагування іншої схеми.
+3) Вийдіть через штатну кнопку. Інший користувач має одразу увійти.
+   Закрийте браузер без успішного release. Через 120 секунд після
+   останнього renew інша сесія має отримати блокування.
+4) Спробуйте save з простроченим токеном після входу нового редактора.
+   Очікується EDIT_LOCK_LOST і відсутність змін у БД. Старий DELETE
+   не видаляє блокування, видане новій вкладці.
+5) Вимкніть мережу. Після спливу права редактор блокує мутації,
+   збереження і зберігає локальне полотно для експорту.
+   Перевірте повторний вхід із тією самою та зі зміненою ревізією.
+6) Запустіть два записи з однаковою ревізією. Очікується один коміт,
+   другий запит має одержати SCHEME_REVISION_CONFLICT. Перевірте,
+   що помилка запису indexed objects відкочує snapshot і ревізію.
+7) Перевірте читача, редактора чужого підрозділу, шапку, прямий
+   виклик старого save, затвердження та записи через APEX, якщо є.
+8) Перевірте save одночасно із renew/acquire і можливу відповідь
+   SCHEME_BUSY. Перевірте збереження локальних змін при помилці API.
+
+Довідка
+Oracle Database 21c SQL Reference, FOR UPDATE
+https://docs.oracle.com/en/database/oracle/oracle-database/21/sqlrf/SELECT.html
+node-oracledb, керування транзакціями
+https://node-oracledb.readthedocs.io/en/latest/user_guide/txn_management.html

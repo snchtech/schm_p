@@ -1,0 +1,339 @@
+АЛЬБОМ СХЕМ
+Дублювання вузла і Ctrl+C / Ctrl+V в межах однієї схеми
+Next.js · React Konva · Zustand · MUI · JavaScript
+
+1. ПОВЕДІНКА
+
+• Правий клік по вузлу → «Дублювати». Редактор створює копію зі
+  зміщенням у координатах аркуша та виділяє її.
+• Виділіть один вузол → Ctrl+C → Ctrl+V. На macOS працює Cmd+C / Cmd+V.
+  Ctrl+C фіксує графіку й анкори на момент копіювання. Ctrl+V можна
+  натискати повторно, а джерело можна перемістити або видалити.
+• Копія отримує новий id, геометрію, поворот, масштаб, стиль і власні
+  анкори. Імпортоване зображення використовує той самий графічний asset.
+• Картка копії порожня. Скидаються назва, equipmentId, markId, параметри,
+  а також ідентифікатори зв’язків з обладнанням зі старих схем.
+  Зв’язки, лінії, ЗВТ і вкладення початкового вузла до копії не переходять.
+• Для змішаного виділення Ctrl+C діє, коли вибрано рівно один вузол
+  і жодної лінії. Контекстне меню дублює вузол, по якому відкрито меню.
+• Буфер живе в редакторі поточної схеми й версії. Команди доступні в
+  режимі редагування за чинною перевіркою ролі та edit lock.
+  Введення в інфокартці й системний буфер тексту працюють як раніше.
+
+2. ФАЙЛ lib/nodeCopy.js
+
+Поля нижче узгоджено з пакетами трансформацій, анкорів, імпорту графіки
+та інфокартки. Перед інтеграцією доповніть список графічних полів вашого
+реєстру символів, якщо окремі типи використовують додаткові властивості.
+Список навмисно явний, щоб старі equipmentId, docObjectId, externalId
+та інші бізнес-поля не потрапили у копію навіть зі старих snapshots.
+
+===== BEGIN nodeCopy.js =====
+const NODE_GRAPHICS = [
+  'type', 'width', 'height', 'radius', 'rotation', 'sizePercent', 'mirrorX',
+  'orientation', 'fill', 'stroke', 'strokeWidth', 'opacity', 'dash',
+  'catalogElementId', 'assetId',
+]
+
+const NESTED_GRAPHICS = [
+  'width', 'height', 'radius', 'rotation', 'sizePercent', 'mirrorX',
+  'orientation', 'fill', 'stroke', 'strokeWidth', 'opacity', 'dash',
+]
+
+const ANCHOR_GRAPHICS = [
+  'positionKind', 'segmentId', 't', 'u', 'v', 'x', 'y', 'label',
+]
+
+function pick(source, keys) {
+  return Object.fromEntries(
+    keys.filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]])
+  )
+}
+
+function nodePoint(node) {
+  return node.position ?? { x: node.x, y: node.y }
+}
+
+export function buildNodeTemplate(node, anchors) {
+  const point = nodePoint(node)
+  if (![point.x, point.y].every(Number.isFinite)) return null
+
+  return structuredClone({
+    point: { x: point.x, y: point.y },
+    nestedPosition: node.position != null,
+    graphics: {
+      ...pick(node, NODE_GRAPHICS),
+      ...(node.data ? { data: pick(node.data, NESTED_GRAPHICS) } : {}),
+    },
+    anchors: anchors
+      .filter(anchor => anchor.parentId === node.id)
+      .map(anchor => pick(anchor, ANCHOR_GRAPHICS)),
+  })
+}
+
+export function findCopyPoint(template, nodes, snapPoint = point => point) {
+  const { point, graphics } = template
+  const width = graphics.width ?? graphics.data?.width ?? 0
+  const height = graphics.height ?? graphics.data?.height ?? 0
+  const radius = graphics.radius ?? graphics.data?.radius ?? 0
+  const scale = (graphics.sizePercent ?? graphics.data?.sizePercent ?? 100) / 100
+  // Діагональ дає запас для повороту, коло має діаметр 2 * radius.
+  const step = Math.max(24, Math.max(Math.hypot(width, height), 2 * radius) * scale + 12)
+  const key = ({ x, y }) => JSON.stringify([x, y])
+  const occupied = new Set(nodes.map(node => key(nodePoint(node))))
+  occupied.add(key(point))
+
+  for (let distance = 1; distance <= occupied.size + 1; distance += 1) {
+    const offset = step * distance
+    const candidates = [
+      { x: point.x + offset, y: point.y },
+      { x: point.x, y: point.y + offset },
+      { x: point.x - offset, y: point.y },
+      { x: point.x, y: point.y - offset },
+    ]
+    for (const candidate of candidates) {
+      const position = snapPoint(candidate, graphics)
+      if (position && [position.x, position.y].every(Number.isFinite) &&
+          !occupied.has(key(position))) return position
+    }
+  }
+
+  return null
+}
+
+export function instantiateNodeCopy(template, point, newId = () => crypto.randomUUID()) {
+  const id = newId()
+  const { x, y } = point
+  const position = template.nestedPosition ? { position: { x, y } } : { x, y }
+  return {
+    node: {
+      ...structuredClone(template.graphics),
+      ...position,
+      id,
+      elementData: {
+        title: '',
+        equipmentId: null,
+        markId: null,
+        parameters: [],
+        updatedAt: null,
+      },
+    },
+    anchors: template.anchors.map(anchor => ({
+      ...structuredClone(anchor),
+      id: newId(),
+      parentId: id,
+    })),
+  }
+}
+===== END nodeCopy.js =====
+
+Позиція підтримує x/y та position.x/y. Якщо ваш renderer читає x/y,
+нормалізуйте успадковані snapshots до цього формату під час завантаження.
+Анкори тут зберігаються в anchors[] і належать вузлу через parentId.
+Анкори, які компонент визначає з типу символу, і надалі генерує renderer.
+Для старої схеми з динамічними node.anchors перенесіть їх у anchors[]
+при нормалізації. Якщо старі координати анкорів абсолютні, спочатку
+перетворіть їх у локальні чинною функцією геометрії вашого редактора.
+
+3. ДОДАТИ В lib/canvasController.js
+
+canEditNow() читає чинну роль, режим, доступ до відкритої версії та edit
+lock. Передайте той самий предикат, який використовують переміщення та
+додавання вузлів. store — існуючий useCanvasStore. commitCopy — наведена
+нижче action або адаптер до вашої спільної транзакції з Undo та dirty.
+
+===== BEGIN canvasController addition =====
+import { buildNodeTemplate, findCopyPoint, instantiateNodeCopy } from './nodeCopy'
+
+export function createNodeCopyCommands({ store, canEditNow, snapPoint, clipboard }) {
+  function readTemplate(id) {
+    const { nodes, anchors = [] } = store.getState()
+    const node = nodes.find(item => item.id === id)
+    return node ? buildNodeTemplate(node, anchors) : null
+  }
+
+  function insert(template) {
+    if (!template || !canEditNow()) return false
+    const state = store.getState()
+    const point = findCopyPoint(template, state.nodes, snapPoint)
+    if (!point) return false
+
+    const copy = instantiateNodeCopy(template, point)
+    state.commitNodeCopy(copy)
+    return true
+  }
+
+  return {
+    duplicateNode(id) {
+      return canEditNow() && insert(readTemplate(id))
+    },
+
+    copySelectedNode() {
+      if (!canEditNow()) return false
+      const { selectedNodeIds = [], selectedEdgeIds = [] } = store.getState()
+      if (selectedNodeIds.length !== 1 || selectedEdgeIds.length) return false
+      const template = readTemplate(selectedNodeIds[0])
+      if (!template) return false
+      clipboard.current = template
+      return true
+    },
+
+    pasteNode() {
+      return insert(clipboard.current)
+    },
+  }
+}
+===== END canvasController addition =====
+
+snapPoint використовуйте той самий, що при додаванні вузла. Він отримує
+координати аркуша й читає актуальну сітку. Якщо є межі аркуша, адаптер може
+повернути null для позиції поза ними. Для перевірки повних габаритів
+використайте другий аргумент graphics в адаптері та застосуйте наявну
+перевірку аркуша. Типова перевірка в пакеті
+уникає однакових центрів, тож розміщення поряд із сусідніми фігурами
+працює за правилами вашого редактора.
+
+4. ДОДАТИ В useCanvasStore.js
+
+Додайте action в існуючий create((set, get) => ({ ... })). Якщо Undo/Redo
+та dirty вже мають спільний механізм, проведіть наведений patch через
+нього однією операцією. Один Undo прибирає вузол разом з його анкорами,
+Redo відновлює їх з тими самими ID. isDirty зіставте з вашим полем.
+Якщо dirty обчислюється зі snapshot, дотримуйтеся чинного механізму.
+
+===== BEGIN useCanvasStore addition =====
+commitNodeCopy: ({ node, anchors }) => set(state => ({
+  nodes: [...state.nodes, node],
+  anchors: [...(state.anchors ?? []), ...anchors],
+  selectedNodeIds: [node.id],
+  selectedEdgeIds: [],
+  isDirty: true,
+})),
+===== END useCanvasStore addition =====
+
+5. ДОДАТИ В CanvasEditor.jsx І КОНТЕКСТНЕ МЕНЮ
+
+Редактор на кожну схему й версію має окремий React key. Це скидає
+внутрішній буфер навіть якщо застосунок використовує один Zustand store.
+Розмістіть обгортку довкола чинного Stage. Вона отримує фокус від кліку
+по полотну. Якщо обгортка вже є, додайте до неї ці handlers та tabIndex.
+На сервері буфер не потрібен.
+
+===== BEGIN CanvasEditor addition =====
+import { useMemo, useRef } from 'react'
+import { createNodeCopyCommands } from './lib/canvasController'
+// useCanvasStore та MenuItem імпортуйте з чинних модулів.
+
+function isInteractive(target) {
+  return target.isContentEditable || Boolean(target.closest(
+    'input, textarea, select, button, a[href], [role="textbox"], ' +
+    '[role="combobox"], [role="dialog"], [role="menu"]'
+  ))
+}
+
+function useNodeCopy({ canEditNow, snapPoint, tool }) {
+  const clipboard = useRef(null)
+  const commands = useMemo(() => createNodeCopyCommands({
+    store: useCanvasStore, canEditNow, snapPoint, clipboard,
+  }), [canEditNow, snapPoint])
+
+  function onPointerDownCapture(event) {
+    const target = event.target
+    if (target instanceof Element && event.currentTarget.contains(target) &&
+        !isInteractive(target)) {
+      event.currentTarget.focus({ preventScroll: true })
+    }
+  }
+
+  function onKeyDown(event) {
+    const target = event.target
+    if (tool !== 'select' || event.defaultPrevented || event.altKey ||
+        event.shiftKey || !(event.ctrlKey || event.metaKey) ||
+        event.nativeEvent.isComposing || !(target instanceof Element) ||
+        !event.currentTarget.contains(target) || isInteractive(target)) return
+
+    // code підтримує фізичні C/V також за української розкладки.
+    const key = event.key.toLowerCase()
+    const isCopy = event.code === 'KeyC' || key === 'c'
+    const isPaste = event.code === 'KeyV' || key === 'v'
+    if (!isCopy && !isPaste) return
+    if (window.getSelection()?.toString()) return
+
+    if (event.repeat) return
+    const handled = isCopy ? commands.copySelectedNode() : commands.pasteNode()
+    if (handled) event.preventDefault()
+  }
+
+  return { commands, onPointerDownCapture, onKeyDown }
+}
+
+// У тілі CanvasEditor, перед return:
+const nodeCopy = useNodeCopy({ canEditNow, snapPoint, tool })
+
+// У JSX обгорніть наявний Stage:
+<div
+  tabIndex={0}
+  aria-label="Полотно схеми"
+  onPointerDownCapture={nodeCopy.onPointerDownCapture}
+  onKeyDown={nodeCopy.onKeyDown}
+>
+  {/* Чинний Stage з шарами */}
+</div>
+
+// У чинному MUI Menu для вузла:
+<MenuItem
+  disabled={!canEdit}
+  onClick={() => {
+    nodeCopy.commands.duplicateNode(menu.nodeId)
+    closeMenu()
+  }}
+>
+  Дублювати
+</MenuItem>
+
+// У батьківському JSX збережіть чинні props CanvasEditor:
+<CanvasEditor key={JSON.stringify([schemeId, versionId])} {...editorProps} />
+===== END CanvasEditor addition =====
+
+tool === 'select' зіставте з назвою вашого режиму виділення. Якщо маєте
+глобальні Ctrl+C/V handlers або MUI-діалог поза обгорткою, узгодьте їх у
+спільному обробнику й додайте чинну перевірку активного діалогу, якщо він
+під час відкриття залишає фокус на полотні. Для вкладень у картці та
+анотацій використовуйте їхні поточні обробники. Якщо контекстне меню вже
+має інший формат, підставте ID вузла з нього замість menu.nodeId.
+
+6. SNAPSHOT І ORACLE
+
+• Копія потрапляє в існуюче пакетне збереження через nodes[] та anchors[].
+  Виділення, isDirty і вміст буфера в snapshot не записуйте.
+• Мапер нового вузла використовує новий клієнтський node.id. Якщо
+  DOC_OBJECT має числовий PK, згенеруйте його чинним механізмом сервера.
+  За новим node.id ідентифікуйте вузол під час повторного save в межах
+  версії, як і для будь-якого щойно доданого вузла.
+• Створіть індексований DOC_OBJECT при save, де це передбачено чинною
+  політикою draft/stable. Порожні title/equipmentId/markId і parameters
+  не породжують рядків бізнес-атрибутів чи зв’язку з обладнанням.
+  Для старих вузлів мапер переходить на резервне поле equipmentId лише
+  коли нове поле відсутнє. Явний null означає порожню прив’язку.
+• Якщо графічний asset також індексується через doc_assets_ref, створіть
+  посилання нового вузла на той самий графічний asset способом, яким
+  зберігається вставка з бібліотеки. Посилання старого вузла і його
+  вкладення залишаються зі старим вузлом.
+• Окремий маршрут duplicate та зміни DDL для цієї операції не потрібні.
+  Запис проходить через чинний endpoint з перевіркою edit lock і доступу.
+
+7. ПЕРЕВІРКА В РЕДАКТОРІ
+
+1. Заповніть картку тестового вузла, додайте анкор, під'єднайте edge
+   і прикріпіть файл. Через меню створіть копію та відкрийте її картку.
+   Очікування — порожня картка, окремий ID, власний анкор і жодного зв'язку.
+2. Скопіюйте повернутий вузол або зображення, вставте двічі на іншому
+   zoom. Звірте форму, поворот, локальні прив'язки й окремі позиції.
+3. Скопіюйте вузол, потім перетягніть або видаліть джерело. Вставка
+   відтворює зафіксований стан. В іншій схемі або версії буфер порожній.
+4. Перевірте Ctrl+C/V в полі «Назва», у режимі reader, після втрати edit
+   lock, за змішаного виділення і за української розкладки.
+5. Збережіть і відкрийте схему знову. Звірте ID, порожню картку,
+   працездатність анкорів та відсутність прив'язки до обладнання в БД.
+6. Якщо у вашому редакторі є Undo/Redo, перевірте, що одна дія прибирає
+   або повертає весь дублікат разом з анкорами.

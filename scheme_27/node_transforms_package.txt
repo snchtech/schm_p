@@ -1,0 +1,595 @@
+АЛЬБОМ СХЕМ
+Зміна розміру, поворот і віддзеркалення вузлів
+Next.js · React Konva · Zustand · MUI · JavaScript
+
+Пакет спирається на контракти dynamic_anchors_implementation.txt та
+imported_graphics_package.txt. Блоки FILE — нові файли, ADD — зміни
+в наявному коді. Шляхи наведені від src/features/canvas. Фактичні
+імпорти реєстру символів, перевірку доступу та прокладання маршруту
+підключіть до чинних функцій редактора.
+
+1. КОНТРАКТ
+
+• Розміри — 50%, 75%, 100%, 125%, 150% від базової геометрії.
+• Поворот — 0°, 90°, 180°, 270°. Дзеркало працює по локальній осі X.
+• x/y — центр вузла в координатах аркуша. Графіка малюється навколо (0,0).
+• width, height і radius описують базову геометрію. Нові жести їх не змінюють.
+• Стан зберігається в nodes[].sizePercent, nodes[].rotation, nodes[].mirrorX.
+• Анкори залишаються в окремому anchors[] з parentId. Підтримуються
+  segmentId/t, image-uv та локальні x/y. Зв'язки використовують nodeId/anchorId.
+• NodesLayer, AnchorLayer і шар ліній мають спільні координати аркуша.
+  Для окремих Layer під одним Stage використовуйте спільний pan/zoom на Stage
+  або однакові viewport-трансформації. screen → sheet виконуйте відносно
+  фактичного контейнера аркуша, який містить pan/zoom.
+• На час жесту один локальний preview підміняє вузол для AnchorLayer і ліній.
+  Zustand отримує лише фінальне значення. Графіка під час жесту рухається в Konva.
+
+===== FILE lib/nodeTransforms/geometry.js =====
+export const SIZE_STEPS = [50, 75, 100, 125, 150]
+export const RIGHT_ANGLES = [0, 90, 180, 270]
+
+export function nearestSize(value) {
+  if (!Number.isFinite(value)) return 100
+  return SIZE_STEPS.reduce((best, step) =>
+    Math.abs(step - value) < Math.abs(best - value) ? step : best
+  )
+}
+
+export function normalizeAngle(angle) {
+  return ((angle % 360) + 360) % 360
+}
+
+export function readNodeTransform(node) {
+  return {
+    sizePercent: nearestSize(node.sizePercent ?? 100),
+    rotation: Number.isFinite(node.rotation) ? normalizeAngle(node.rotation) : 0,
+    mirrorX: node.mirrorX === true,
+  }
+}
+
+export function sheetFromLocal(node, point) {
+  // Preview може мати проміжний, недискретний масштаб.
+  const scale = (node.sizePercent ?? 100) / 100
+  const angle = (node.rotation ?? 0) * Math.PI / 180
+  const x = point.x * scale * (node.mirrorX ? -1 : 1)
+  const y = point.y * scale
+  return {
+    x: node.x + x * Math.cos(angle) - y * Math.sin(angle),
+    y: node.y + x * Math.sin(angle) + y * Math.cos(angle),
+  }
+}
+
+export function localFromSheet(node, point) {
+  const scale = (node.sizePercent ?? 100) / 100
+  const angle = (node.rotation ?? 0) * Math.PI / 180
+  const x = point.x - node.x
+  const y = point.y - node.y
+  return {
+    x: (x * Math.cos(angle) + y * Math.sin(angle)) / scale * (node.mirrorX ? -1 : 1),
+    y: (-x * Math.sin(angle) + y * Math.cos(angle)) / scale,
+  }
+}
+
+export function pointerOnSheet(viewport) {
+  const pointer = viewport?.getStage()?.getPointerPosition()
+  return pointer
+    ? viewport.getAbsoluteTransform().copy().invert().point(pointer)
+    : null
+}
+
+===== FILE lib/nodeTransforms/anchorCoordinates.js =====
+import { pointAt, closestSegment, projectToSegment } from '../anchors/anchorGeometry'
+import { localFromSheet, sheetFromLocal } from './geometry'
+
+function atOrigin(node) {
+  // pointAt із попереднього пакета додає node.x/y до базової геометрії.
+  return { ...node, x: 0, y: 0 }
+}
+
+export function anchorLocalPoint(node, anchor) {
+  if (anchor.positionKind === 'image-uv' || node.type === 'imported-graphic') {
+    const sides = {
+      top: [anchor.t, 0], bottom: [anchor.t, 1],
+      left: [0, anchor.t], right: [1, anchor.t],
+    }
+    const uv = anchor.positionKind === 'image-uv' ? [anchor.u, anchor.v] :
+      Object.hasOwn(sides, anchor.segmentId) ? sides[anchor.segmentId] : null
+    if (uv && [...uv, node.width, node.height].every(Number.isFinite) &&
+        node.width > 0 && node.height > 0) {
+      return { x: (uv[0] - 0.5) * node.width, y: (uv[1] - 0.5) * node.height }
+    }
+  }
+  if (anchor.segmentId != null && Number.isFinite(anchor.t)) {
+    const point = pointAt(atOrigin(node), anchor.segmentId, anchor.t)
+    if (point) return point
+  }
+  return Number.isFinite(anchor.x) && Number.isFinite(anchor.y)
+    ? { x: anchor.x, y: anchor.y }
+    : null
+}
+
+export function anchorSheetPoint(node, anchor) {
+  const local = anchorLocalPoint(node, anchor)
+  return local && sheetFromLocal(node, local)
+}
+
+export function projectAnchorOnSheet(node, sheetPoint, segmentId) {
+  const local = localFromSheet(node, sheetPoint)
+  const baseNode = atOrigin(node)
+  const result = segmentId == null
+    ? closestSegment(baseNode, local)
+    : projectToSegment(baseNode, segmentId, local)
+  return result && { ...result, point: sheetFromLocal(node, result.point) }
+}
+
+export function makeEndpointResolver(nodes, anchors) {
+  const nodeById = new Map(nodes.map(node => [node.id, node]))
+  const anchorsByNode = new Map()
+  for (const anchor of anchors) {
+    const byId = anchorsByNode.get(anchor.parentId) ?? new Map()
+    byId.set(anchor.id, anchor)
+    anchorsByNode.set(anchor.parentId, byId)
+  }
+
+  return endpoint => {
+    if (!endpoint) return null
+    if (endpoint.nodeId == null && endpoint.anchorId == null) {
+      return Number.isFinite(endpoint.x) && Number.isFinite(endpoint.y)
+        ? { x: endpoint.x, y: endpoint.y }
+        : null
+    }
+    const node = nodeById.get(endpoint.nodeId)
+    const anchor = anchorsByNode.get(endpoint.nodeId)?.get(endpoint.anchorId)
+    return node && anchor ? anchorSheetPoint(node, anchor) : null
+  }
+}
+
+===== ADD useCanvasStore.js =====
+// Додайте action в існуючий create((set, get) => ({ ... })). Якщо вже є
+// updateNode(id, patch), використайте його замість дублювання цього action.
+// Зберігайте один запис undo через чинний механізм редактора.
+
+patchNodeGeometry: (id, patch) => set(state => {
+  const index = state.nodes.findIndex(node => node.id === id)
+  if (index < 0) return state
+  const current = state.nodes[index]
+  if (Object.entries(patch).every(([key, value]) => current[key] === value)) return state
+  const nodes = state.nodes.slice()
+  nodes[index] = { ...current, ...patch }
+  return { nodes }
+}),
+
+===== ADD lib/canvasController.js =====
+import { useCanvasStore } from '@/store/useCanvasStore'
+import {
+  nearestSize, normalizeAngle, readNodeTransform, SIZE_STEPS,
+} from './nodeTransforms/geometry'
+
+// Створіть controller для відкритої схеми. canEdit читає поточний стан
+// доступу і режим редактора, включно з правом на конкретну схему.
+export function createNodeTransformCommands(canEdit) {
+  function apply(id, getPatch) {
+    if (!canEdit()) return false
+    const state = useCanvasStore.getState()
+    const node = state.nodes.find(item => item.id === id)
+    if (!node) return false
+    state.patchNodeGeometry(id, getPatch(readNodeTransform(node)))
+    return true
+  }
+
+  return {
+    stepSize(id, direction) {
+      if (direction !== 1 && direction !== -1) return false
+      return apply(id, ({ sizePercent }) => {
+        const current = SIZE_STEPS.indexOf(sizePercent)
+        const next = Math.max(0, Math.min(SIZE_STEPS.length - 1, current + direction))
+        return { sizePercent: SIZE_STEPS[next] }
+      })
+    },
+    setSize(id, percent) {
+      if (!Number.isFinite(percent)) return false
+      return apply(id, () => ({ sizePercent: nearestSize(percent) }))
+    },
+    rotate(id, direction) {
+      if (direction !== 1 && direction !== -1) return false
+      return apply(id, ({ rotation }) => {
+        // Для старого довільного кута перша команда вибирає наступний
+        // ортогональний кут у заданому напрямку.
+        const quarter = rotation / 90
+        const next = direction === 1 ? Math.floor(quarter) + 1 : Math.ceil(quarter) - 1
+        return { rotation: normalizeAngle(next * 90) }
+      })
+    },
+    mirror(id) {
+      return apply(id, ({ mirrorX }) => ({ mirrorX: !mirrorX }))
+    },
+    move(id, point) {
+      if (!point || ![point.x, point.y].every(Number.isFinite)) return false
+      return apply(id, () => ({ x: point.x, y: point.y }))
+    },
+  }
+}
+
+===== FILE ui/TransformableNode.jsx =====
+'use client'
+
+import { useLayoutEffect, useRef } from 'react'
+import { Group, Transformer } from 'react-konva'
+import { nearestSize, readNodeTransform } from '../lib/nodeTransforms/geometry'
+
+const CORNERS = ['top-left', 'top-right', 'bottom-left', 'bottom-right']
+const MIN_SCALE = 0.5
+const MAX_SCALE = 1.5
+
+export default function TransformableNode({
+  node, selected, canEdit, editingAnchor, enableResize = true,
+  commands, onPreview, onSelect, onMenu, onPlaceAnchor, children,
+}) {
+  const group = useRef(null)
+  const transformer = useRef(null)
+  const saved = readNodeTransform(node)
+  const scale = saved.sizePercent / 100
+  const showTransformer = canEdit && selected && !editingAnchor && enableResize
+
+  useLayoutEffect(() => {
+    const tr = transformer.current
+    if (!showTransformer || !tr || !group.current) return
+    tr.nodes([group.current])
+    tr.forceUpdate()
+    return () => tr.nodes([])
+  }, [showTransformer, node.id])
+
+  useLayoutEffect(() => {
+    transformer.current?.forceUpdate()
+  }, [scale, saved.rotation, saved.mirrorX, node.width, node.height, node.radius])
+
+  function handleTransform() {
+    const target = group.current
+    if (!target) return
+    // Рамка Konva може змістити групу для асиметричної графіки.
+    // Центр вузла має збігатися з x/y, які використовують лінії.
+    const liveScale = target.scaleX()
+    target.setAttrs({
+      x: node.x, y: node.y, rotation: saved.rotation, skewX: 0, skewY: 0,
+      scaleX: liveScale, scaleY: liveScale,
+    })
+    onPreview?.({ ...node, ...saved, sizePercent: liveScale * 100 })
+  }
+
+  function finishResize() {
+    const target = group.current
+    if (!target) return
+    const percent = nearestSize(target.scaleX() * 100)
+    const committed = canEdit && commands.setSize(node.id, percent)
+    const finalScale = committed ? percent / 100 : scale
+    // Синхронізуємо Konva навіть тоді, коли Zustand залишив той самий крок.
+    target.setAttrs({
+      x: node.x, y: node.y, rotation: saved.rotation,
+      scaleX: finalScale, scaleY: finalScale, skewX: 0, skewY: 0,
+    })
+    transformer.current?.forceUpdate()
+    target.getLayer()?.batchDraw()
+    onPreview?.(null)
+  }
+
+  function finishDrag(event) {
+    const target = group.current
+    if (event.target !== target) return
+    if (!canEdit || !commands.move(node.id, target.position())) {
+      target.position({ x: node.x, y: node.y })
+      target.getLayer()?.batchDraw()
+    }
+    onPreview?.(null)
+  }
+
+  return <>
+    <Group
+      ref={group} x={node.x} y={node.y} rotation={saved.rotation}
+      scaleX={scale} scaleY={scale} draggable={canEdit && !editingAnchor}
+      onDragMove={event => {
+        if (event.target !== group.current) return
+        onPreview?.({ ...node, ...saved, ...group.current.position() })
+      }}
+      onDragEnd={finishDrag}
+      onTransform={handleTransform}
+      onTransformEnd={finishResize}
+      onClick={event => {
+        event.cancelBubble = true
+        if (editingAnchor) {
+          if (canEdit) {
+            // Внутрішня група враховує також віддзеркалення.
+            const point = group.current?.findOne('.node-symbol')?.getRelativePointerPosition()
+            if (point) onPlaceAnchor?.(node.id, point)
+          }
+          return
+        }
+        onSelect?.(node.id)
+      }}
+      onContextMenu={event => {
+        event.evt.preventDefault()
+        event.cancelBubble = true
+        if (!canEdit) return
+        const localPoint = group.current?.findOne('.node-symbol')?.getRelativePointerPosition()
+        onMenu?.({
+          nodeId: node.id, clientX: event.evt.clientX, clientY: event.evt.clientY,
+          localPoint,
+        })
+      }}
+    >
+      <Group name="node-symbol" scaleX={saved.mirrorX ? -1 : 1}>{children}</Group>
+    </Group>
+    {showTransformer && <Transformer
+      ref={transformer}
+      keepRatio centeredScaling rotateEnabled={false} flipEnabled={false}
+      enabledAnchors={CORNERS}
+      boundBoxFunc={(oldBox, newBox) => {
+        const current = group.current?.scaleX()
+        const requested = current * newBox.width / oldBox.width
+        if (!Number.isFinite(requested) || newBox.width <= 0 || newBox.height <= 0 ||
+            requested < MIN_SCALE - 1e-8 || requested > MAX_SCALE + 1e-8) {
+          return oldBox
+        }
+        return newBox
+      }}
+    />}
+  </>
+}
+
+===== FILE ui/NodeTransformMenu.jsx =====
+'use client'
+
+import { Divider, Menu, MenuItem } from '@mui/material'
+import { readNodeTransform, SIZE_STEPS } from '../lib/nodeTransforms/geometry'
+
+export default function NodeTransformMenu({
+  menu, node, canEdit, commands, onClose, onAddAnchor,
+}) {
+  const { sizePercent, mirrorX } = readNodeTransform(menu && node ? node : {})
+  const run = action => () => {
+    action()
+    onClose()
+  }
+
+  return (
+    <Menu
+      open={Boolean(canEdit && menu && node)}
+      onClose={onClose}
+      anchorReference="anchorPosition"
+      anchorPosition={menu ? { top: menu.clientY, left: menu.clientX } : undefined}
+    >
+      <MenuItem disabled>Розмір · {sizePercent}%</MenuItem>
+      <MenuItem disabled={sizePercent === SIZE_STEPS[0]}
+        onClick={run(() => commands.stepSize(node.id, -1))}>Зменшити</MenuItem>
+      <MenuItem disabled={sizePercent === SIZE_STEPS.at(-1)}
+        onClick={run(() => commands.stepSize(node.id, 1))}>Збільшити</MenuItem>
+      <Divider />
+      <MenuItem onClick={run(() => commands.rotate(node.id, -1))}>Повернути ліворуч на 90°</MenuItem>
+      <MenuItem onClick={run(() => commands.rotate(node.id, 1))}>Повернути праворуч на 90°</MenuItem>
+      <MenuItem onClick={run(() => commands.mirror(node.id))}>
+        {mirrorX ? 'Скасувати віддзеркалення' : 'Віддзеркалити'}
+      </MenuItem>
+      {onAddAnchor && menu?.localPoint && <MenuItem onClick={run(() => onAddAnchor(menu))}>
+        Додати анкор
+      </MenuItem>}
+    </Menu>
+  )
+}
+
+===== FILE ui/CanvasNodeTransforms.jsx =====
+'use client'
+
+import { useMemo, useState } from 'react'
+import { Circle, Line } from 'react-konva'
+import { useCanvasStore } from '@/store/useCanvasStore'
+import { createNodeTransformCommands } from '../lib/canvasController'
+import { makeEndpointResolver, anchorSheetPoint } from '../lib/nodeTransforms/anchorCoordinates'
+import { sheetFromLocal } from '../lib/nodeTransforms/geometry'
+import TransformableNode from './TransformableNode'
+import NodeTransformMenu from './NodeTransformMenu'
+
+// Викличте цей hook у компоненті, який збирає Stage і DOM-меню.
+export function useCanvasNodeTransforms(canEditNow) {
+  const nodes = useCanvasStore(state => state.nodes)
+  const anchors = useCanvasStore(state => state.anchors)
+  const [preview, setPreview] = useState(null)
+  const [menu, setMenu] = useState(null)
+  const commands = useMemo(() => createNodeTransformCommands(canEditNow), [canEditNow])
+  const displayNodes = useMemo(() =>
+    preview ? nodes.map(node => node.id === preview.id ? preview : node) : nodes,
+    [nodes, preview])
+  const nodesById = useMemo(() =>
+    new Map(displayNodes.map(node => [node.id, node])), [displayNodes])
+  const resolveEndpoint = useMemo(() =>
+    makeEndpointResolver(displayNodes, anchors), [displayNodes, anchors])
+
+  return {
+    nodes, anchors, nodesById, resolveEndpoint, commands, menu,
+    setPreview, setMenu,
+  }
+}
+
+// Всередині шару вузлів. renderSymbol(node) повертає лише локальну графіку.
+// Збережіть чинні обробники вибору, подвійного кліку й прив'язки обладнання.
+export function TransformedNodes({
+  feature, canEdit, selectedId, editingAnchorNodeId, renderSymbol,
+  onSelect, onPlaceAnchor,
+}) {
+  return feature.nodes.map(node => (
+    <TransformableNode
+      key={node.id}
+      node={node}
+      canEdit={canEdit}
+      selected={selectedId === node.id}
+      editingAnchor={editingAnchorNodeId === node.id}
+      commands={feature.commands}
+      onPreview={feature.setPreview}
+      onSelect={onSelect}
+      onMenu={feature.setMenu}
+      onPlaceAnchor={onPlaceAnchor}
+    >
+      {renderSymbol(node)}
+    </TransformableNode>
+  ))
+}
+
+// Цей приклад показує геометрію маркерів. У чинному AnchorLayer залиште
+// обробники кліку, контекстного меню та редагування анкорів, оновіть x/y
+// і передайте display-вузол через feature.nodesById.
+export function TransformedAnchorMarkers({ feature, onAnchorClick }) {
+  return feature.anchors.map(anchor => {
+    const node = feature.nodesById.get(anchor.parentId)
+    const point = node && anchorSheetPoint(node, anchor)
+    if (!point) return null
+    return <Circle
+      key={anchor.id} {...point}
+      radius={4} fill="#2584d8"
+      onClick={event => {
+        event.cancelBubble = true
+        onAnchorClick?.(anchor.parentId, anchor.id)
+      }}
+    />
+  })
+}
+
+// Приклад для масиву проміжних точок. Для ортогональних ліній передайте
+// кінці у чинний routeOrthogonal, який повертає повний масив для Line.
+export function TransformedLines({ lines, resolveEndpoint, routeOrthogonal }) {
+  return lines.map(line => {
+    const start = resolveEndpoint(line.start)
+    const end = resolveEndpoint(line.end)
+    if (!start || !end) return null
+    const points = line.orthogonal
+      ? routeOrthogonal(line, start, end)
+      : [start.x, start.y, ...(line.points ?? []), end.x, end.y]
+    return <Line key={line.id} points={points} stroke={line.stroke ?? '#263238'} />
+  })
+}
+
+// DOM-компонент поряд зі Stage. addSegmentAnchor — чинний createAnchor;
+// addImageAnchor — чинний action з пакета імпортованої графіки.
+export function CanvasNodeTransformMenu({
+  feature, canEdit, addSegmentAnchor, addImageAnchor,
+}) {
+  const menu = feature.menu
+  const node = feature.nodesById.get(menu?.nodeId)
+
+  function addAnchor({ nodeId, localPoint }) {
+    if (!node || !localPoint) return
+    if (node.type === 'imported-graphic') {
+      addImageAnchor(nodeId, localPoint)
+      return
+    }
+    addSegmentAnchor(nodeId, sheetFromLocal(node, localPoint))
+  }
+
+  const supportsAdd = node?.type === 'imported-graphic'
+    ? Boolean(addImageAnchor)
+    : Boolean(addSegmentAnchor)
+
+  return <NodeTransformMenu
+    menu={menu} node={node} canEdit={canEdit}
+    commands={feature.commands}
+    onClose={() => feature.setMenu(null)}
+    onAddAnchor={supportsAdd ? addAnchor : undefined}
+  />
+}
+
+===== ADD lib/anchors/anchorController.js та AnchorLayer.jsx =====
+1. У createAnchor замініть closestSegment(node, sheetPoint) на
+   projectAnchorOnSheet(node, sheetPoint).
+2. У moveAnchor та dragBoundFunc замініть projectToSegment(node, segmentId, point)
+   на projectAnchorOnSheet(node, point, segmentId).
+3. У рендері маркерів замініть anchorPosition(node, anchor) на
+   anchorSheetPoint(node, anchor). Реактивно використовуйте display-вузол.
+4. Для dragBoundFunc виконайте absolute → sheet через inverse трансформації
+   viewport, а після проєкції — sheet → absolute через пряму трансформацію.
+5. Якщо маршрут лінії використовує нормаль анкора, трансформуйте її теж.
+   Обчисліть sheetFromLocal(node, normal) мінус sheetFromLocal(node, {x:0,y:0})
+   і нормалізуйте отриманий вектор. Це врахує поворот і дзеркальність.
+6. ЗВТ або інші похідні від маршруту об'єкти мають читати перераховану
+   геометрію лінії. Якщо в редакторі маршрут кешується, інвалідуйте тільки
+   пов'язані лінії за nodeId при підтвердженні команди.
+
+===== ADD Підключення у наявний Canvas =====
+• feature = useCanvasNodeTransforms(canEditNow) у компоненті Canvas.
+  canEditNow має читати актуальний доступ із useAuthStore або з наявного
+  механізму перевірки доступу до відкритої версії. Передайте поточний canEdit
+  також у компоненти для видимості ручок і меню.
+• У шарі вузлів під'єднайте TransformedNodes. У чинному EdgeLayer і шарі
+  конекторів під'єднайте feature.resolveEndpoint. Якщо формат edges відмінний,
+  зіставте його start/end з { nodeId, anchorId } або { x, y } для вільного кінця.
+  Відсутній анкор потрібно обробляти наявним режимом відображення пошкоджених
+  зв'язків. У прикладі така лінія пропускається.
+• Якщо в line.points збережено весь маршрут, замініть першу та останню точки
+  або використайте чинний маршрутизатор. Для проміжних точок код із прикладу
+  можна брати без змін. Ручний маршрут і його метадані зберігайте в line.
+• Обгорніть імпортований Image тим самим TransformableNode. Залиште завантаження
+  asset та базовий Rect/Image із x=-width/2, y=-height/2. Приберіть попередні
+  Group із трансформаціями та Transformer з ImageElement. Для CircleElement
+  лишіть базовий Circle навколо (0,0). Прив'язки подій на графіці перенесіть
+  до обгортки або передайте обробниками.
+• Додайте CanvasNodeTransformMenu поруч зі Stage у DOM, або перенесіть його
+  пункти в чинне контекстне меню. Konva Group приймає лише Konva-вузли.
+• Під час зміни схеми перемонтуйте компонент Canvas за ключем версії або
+  скидайте preview і меню на перемиканні. Preview не є частиною snapshot.
+• Resize працює відносно центра. boundBoxFunc відхиляє крок за межею, тому
+  швидкий рух миші може зупинити рамку трохи раніше. Фінальний resize та
+  команди меню все одно використовують тільки п'ять допустимих розмірів.
+
+===== ADD Snapshot, API та Oracle =====
+Цей блок можна спільно застосовувати при відкритті, імпорті та збереженні.
+Якщо x/y у старому форматі означали верхній лівий кут, конвертуйте його
+в центр у версійній міграції перед цим кроком. Для старого повернутого
+символу врахуйте його фактичну стару точку обертання. Старий width/height
+або radius, у який вже було записано resize, прийміть за базу на 100%.
+Старі довільні кути залишаються видимими, поки редактор не натисне поворот.
+
+===== FILE lib/nodeTransforms/snapshotNodeTransform.js =====
+import { RIGHT_ANGLES, SIZE_STEPS, readNodeTransform } from './geometry'
+
+export function hydrateNodeTransform(node) {
+  return { ...node, ...readNodeTransform(node) }
+}
+
+export function validSavedTransform(node, previousNode) {
+  if (node.sizePercent !== undefined && !SIZE_STEPS.includes(node.sizePercent)) return false
+  if (node.mirrorX !== undefined && typeof node.mirrorX !== 'boolean') return false
+  if (node.rotation === undefined || RIGHT_ANGLES.includes(node.rotation)) return true
+  // Спільне збереження старої схеми може містити довільний старий кут.
+  const previous = previousNode && readNodeTransform(previousNode).rotation
+  return Number.isFinite(node.rotation) && node.rotation === previous
+}
+
+• hydrateNodeTransform застосуйте до snapshot.nodes після наявних міграцій.
+  У buildSnapshot серіалізуйте nodes і anchors разом з рештою сутностей.
+  Якщо buildSnapshot має білий список полів, додайте sizePercent/rotation/mirrorX.
+• На API перед записом перевіряйте права на версію та validSavedTransform.
+  previousNode отримуйте зі збереженої версії для відповідного ID.
+  Для імпорту старого файлу з довільним кутом у новий документ окремо
+  зведіть кут до найближчих 90° (або реалізуйте наявну політику міграцій).
+• Якщо вузли збираються також у DOC_OBJECT_ATTRIBUTE, включіть у чинний
+  мапер SIZE_PERCENT (число), ROTATION (число), MIRROR_X (0/1 або boolean
+  за чинним форматом атрибутів). Зберігайте індексовані значення й snapshot
+  у наявній транзакції збереження. Анкори та посилання в DOC_OBJECT_LINK
+  зберігайте зі старими ідентифікаторами.
+• Якщо існуюча копія/експорт схеми використовує білий список полів,
+  включіть ці три поля також туди. Після повторного відкриття перевірте
+  відновлення геометрії та прив'язок.
+
+ПЕРЕВІРКА В РЕДАКТОРІ
+
+1. Вузол 100 × 60 із лівим анкором у локальній точці (-50,0) поставте
+   в (200,100). При 150%, дзеркалі й повороті 90° анкор очікується в
+   (200,175), там само має бути кінець лінії.
+2. При zoom 50% і 200% додайте анкор на повернутому зображенні.
+   Порівняйте позиції до/після зміни zoom та повторного відкриття.
+3. Протестуйте круг, прямокутник та імпортоване зображення. У кожному
+   випадку перевірте drag, короткий resize в межах одного кроку, resize до
+   обох меж, чотири повороти й подвійне віддзеркалення.
+4. Перевірте прямий і ортогональний конектори, чинну інформаційну картку
+   та схему в режимі перегляду. Режим перегляду має приховувати редагування.
+
+Посилання
+https://konvajs.org/docs/react/Transformer.html
+https://konvajs.org/docs/select_and_transform/Resize_Limits.html
+https://konvajs.org/docs/sandbox/Relative_Pointer_Position.html
