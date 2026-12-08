@@ -1,0 +1,286 @@
+ДИНАМІЧНІ АНКОРИ — PATCH 2
+Next.js / React Konva / Zustand / MUI
+Доповнення до dynamic_anchors_implementation.txt
+
+1. ДІАГНОСТИКА
+Старий closestSegment математично правильний для центрованого прямокутника без трансформацій. Найімовірніше, помилка в координатах або фактичній геометрії. Не виправляти її зміною порядку сторін чи штучним зміщенням t. Старий пакет також використовує Stage onClick, який не отримує подію, якщо дочірній компонент встановив cancelBubble. Старий AnchorLayer уже має onContextMenu, тому перевірити треба його підключення, видимість та hit graph.
+
+Нижче один узгоджений варіант: проєкція у координатах canvas (екранні пікселі Konva), t відносно локального контуру. Для прямокутника використовуємо реальний Konva.Rect, для кола — Konva.Circle. Це усуває припущення про центр або верхній лівий кут. Підтримуються pan, zoom, rotation, mirror, масштабування прямокутника. Для кола передбачено рівномірний масштаб; еліпс потребує окремого адаптера. Не змішувати цей модуль зі старими викликами pointAt(node,...).
+
+2. anchorGeometry.js — замінити геометрію для circle/rectangle
+
+export const clamp01 = t => Math.max(0, Math.min(1, t));
+const distance2 = (a,b) => (a.x-b.x)**2 + (a.y-b.y)**2;
+const lerp = (a,b,t) => ({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t});
+
+export function projectLine(p,a,b) {
+  const dx=b.x-a.x, dy=b.y-a.y;
+  const length2=dx*dx+dy*dy;
+  if (!Number.isFinite(length2) || length2 < 1e-12) return null;
+  const rawT=((p.x-a.x)*dx+(p.y-a.y)*dy)/length2;
+  const t=clamp01(rawT);
+  const point=lerp(a,b,t);
+  return {t,rawT,point,distance2:distance2(p,point)};
+}
+
+export function getSegments(shape) {
+  if (!shape) return [];
+  if (shape.getClassName()==='Circle') return [{id:'circumference'}];
+  if (shape.getClassName()!=='Rect') return [];
+  const w=shape.width(), h=shape.height();
+  if (!(w>0 && h>0)) return [];
+  const tl={x:0,y:0}, tr={x:w,y:0}, bl={x:0,y:h}, br={x:w,y:h};
+  return [
+    {id:'top',a:tl,b:tr}, {id:'right',a:tr,b:br},
+    {id:'bottom',a:bl,b:br}, {id:'left',a:tl,b:bl}
+  ];
+}
+
+export function pointAt(shape,segmentId,t) {
+  const s=getSegments(shape).find(s=>s.id===segmentId);
+  if (!s || !Number.isFinite(t)) return null;
+  t=clamp01(t);
+  const local=s.id==='circumference'
+    ? {x:shape.radius()*Math.cos(t*2*Math.PI),y:shape.radius()*Math.sin(t*2*Math.PI)}
+    : lerp(s.a,s.b,t);
+  return shape.getAbsoluteTransform().point(local);
+}
+
+export function projectToSegment(shape,segmentId,p) {
+  const s=getSegments(shape).find(s=>s.id===segmentId);
+  if (!s || !p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+  const tr=shape.getAbsoluteTransform();
+  if (s.id==='circumference') {
+    const [a,b,c,d]=tr.getMatrix();
+    const u=Math.hypot(a,b), v=Math.hypot(c,d);
+    if (Math.min(u,v)<1e-9 || Math.abs(u-v)>1e-6*Math.max(u,v) || Math.abs(a*c+b*d)>1e-6*u*v) return null;
+    const q=tr.copy().invert().point(p);
+    const t=(Math.atan2(q.y,q.x)/(2*Math.PI)+1)%1;
+    const point=pointAt(shape,segmentId,t);
+    return {segmentId,t,point,distance2:distance2(p,point)};
+  }
+  const result=projectLine(p,tr.point(s.a),tr.point(s.b));
+  return result && {...result,segmentId};
+}
+
+export function closestSegment(shape,p) {
+  let best=null;
+  for (const s of getSegments(shape)) {
+    const candidate=projectToSegment(shape,s.id,p);
+    if (candidate && (!best || candidate.distance2<best.distance2)) best=candidate;
+  }
+  return best;
+}
+
+// Перетворення canvas-пікселів у локальні координати шару.
+export function toLayerPoint(layer,p) {
+  return layer.getAbsoluteTransform().copy().invert().point(p);
+}
+
+// Для існуючого router: результат у координатах Stage, не canvas-пікселях.
+export function anchorPosition(shape,anchor) {
+  const p=pointAt(shape,anchor.segmentId,anchor.t);
+  return p && toLayerPoint(shape.getStage(),p);
+}
+
+Примітка: Rect має прямі кути. Для cornerRadius або складного SVG потрібні реальні сегменти контуру. Геометрія проходить по центральній лінії stroke. Не використовувати getClientRect(): він повертає bounding box, а не повернутий контур. На точному куті дві сторони рівновіддалені; порядок сегментів вирішує нічию. За потреби дати ручний вибір сторони.
+
+3. Реєстрація реальної фігури
+У компоненті редактора створити стабільний реєстр:
+
+const shapesRef = useRef(new Map());
+const [geometryRevision, bumpGeometry] = useReducer(n=>n+1,0);
+const registerShape = useCallback((id,shape)=>{
+  if (shape) shapesRef.current.set(id,shape);
+  else shapesRef.current.delete(id);
+  bumpGeometry();
+},[]);
+
+У RectangleElement прийняти registerShape як prop:
+const shapeRef = useCallback(shape=>registerShape(el.id,shape),[registerShape,el.id]);
+// На реальному Rect, не Group:
+<Rect ref={shapeRef} x={-el.width/2} y={-el.height/2}
+  width={el.width} height={el.height} fill={el.fill} />
+
+Якщо твій Rect має x=0,y=0 — залишити як є! Не міняти існуюче малювання. Для Circle аналогічно ref на Circle. Передати registerShape через renderNode. Не використовувати нестабільний inline ref, який викликає bumpGeometry при кожному render. Один id — одна основна геометрія. Для бібліотечних складних фігур згодом окремий registry адаптерів.
+
+4. Контролер — замінити createAnchor/moveAnchor
+import {useCanvasStore} from '@/store/useCanvasStore';
+import {closestSegment,projectToSegment} from './anchorGeometry';
+
+export function createAnchor(nodeId,shape,canvasPoint,{maxConnections=1,threshold=16}={}) {
+  const s=useCanvasStore.getState();
+  if (!s.nodes.some(n=>n.id===nodeId) || !shape) throw Error('Фігуру не знайдено');
+  const hit=closestSegment(shape,canvasPoint);
+  if (!hit || hit.distance2>threshold**2) return null;
+  const anchor={id:crypto.randomUUID(),parentId:nodeId,segmentId:hit.segmentId,t:hit.t,maxConnections};
+  s.addAnchor(anchor);
+  return anchor;
+}
+
+export function moveAnchor(anchorId,shape,canvasPoint) {
+  const s=useCanvasStore.getState();
+  const a=s.anchors.find(a=>a.id===anchorId);
+  if (!a || !shape) return null;
+  const hit=projectToSegment(shape,a.segmentId,canvasPoint);
+  if (hit) s.updateAnchor(a.id,{t:hit.t});
+  return hit;
+}
+
+Викликати тільки після перевірки isEditor та блокування редагування. Старі сигнатури більше не застосовувати. Zustand та snapshot не змінюються. Не зберігати shape, ref або canvasPoint в snapshot.
+
+5. Контекстне меню та режим додавання
+У поточному компоненті Stage (не створювати другий Stage):
+const [menu,setMenu]=useState(null);
+const [placementNodeId,setPlacementNodeId]=useState(null);
+const placementRef=useRef(null);
+function setPlacement(id){ placementRef.current=id; setPlacementNodeId(id); }
+
+function openNodeMenu(e,nodeId){
+  e.evt.preventDefault(); e.cancelBubble=true;
+  if (!isEditor) return;
+  setMenu({kind:'node',nodeId,clientX:e.evt.clientX,clientY:e.evt.clientY});
+}
+function openAnchorMenu(e,anchor){
+  e.evt.preventDefault(); e.cancelBubble=true;
+  if (!isEditor) return;
+  setMenu({kind:'anchor',anchorId:anchor.id,clientX:e.evt.clientX,clientY:e.evt.clientY});
+}
+
+// Передати до існуючого MUI MenuItem «Додати анкор»:
+function onAdd(m){setPlacement(m.nodeId);setMenu(null);}
+
+// Native capture на контейнері Stage: працює навіть якщо Konva child
+// зупиняє bubbling. Під час placement блокуємо звичайний drag/select.
+useEffect(()=>{
+  const stage=stageRef.current;
+  if (!stage) return;
+  const container=stage.container();
+  function capture(e){
+    const id=placementRef.current;
+    if (!isEditor || !id || e.button!==0) return;
+    e.preventDefault(); e.stopPropagation();
+    stage.setPointersPositions(e);
+    const p=stage.getPointerPosition();
+    if (!p) return;
+    const a=createAnchor(id,shapesRef.current.get(id),p);
+    if (a) setPlacement(null);
+    // Якщо null: залишити режим активним, показати «Клікніть біля контуру».
+  }
+  function escape(e){if(e.key==='Escape') setPlacement(null);}
+  container.addEventListener('mousedown',capture,true);
+  window.addEventListener('keydown',escape);
+  return ()=>{
+    container.removeEventListener('mousedown',capture,true);
+    window.removeEventListener('keydown',escape);
+  };
+},[isEditor]);
+
+Цей варіант для desktop mouse, як у запиті. Для touch/pointer потрібен окремий узгоджений input pipeline. При зміні схеми або втраті прав очистити placement/menu. Вимкнути draggable Stage/nodes під час placement. Видалити старий onStageClick для створення анкора, щоб не було дублювання. Не використовувати clientX/Y для геометрії; вони лише для MUI Menu. Не інвертувати Stage перед closestSegment — він уже працює в canvas-пікселях. Якщо Stage монтується умовно, встановлювати listener після його фактичного mount.
+
+6. AnchorLayer.jsx — заміна
+'use client';
+import React,{useLayoutEffect,useRef} from 'react';
+import {Layer,Circle} from 'react-konva';
+import {useCanvasStore} from '@/store/useCanvasStore';
+import {pointAt,toLayerPoint,projectToSegment} from '../lib/anchors/anchorGeometry';
+import {moveAnchor} from '../lib/anchors/anchorController';
+
+export default function AnchorLayer({shapesRef,geometryRevision,isEditor,visible=true,placementNodeId,onAnchorClick,onAnchorContextMenu}){
+  const anchors=useCanvasStore(s=>s.anchors);
+  const nodes=useCanvasStore(s=>s.nodes);
+  const layerRef=useRef(null);
+  // Після commit геометрія Konva актуальна; синхронізуємо маркери.
+  useLayoutEffect(()=>{
+    const layer=layerRef.current;
+    if (!layer) return;
+    const byId=new Map(anchors.map(a=>[a.id,a]));
+    layer.getChildren().forEach(marker=>{
+      const a=byId.get(marker.getAttr('anchorId'));
+      const shape=a && shapesRef.current.get(a.parentId);
+      const p=shape && pointAt(shape,a.segmentId,a.t);
+      marker.visible(Boolean(p));
+      if(p) marker.position(toLayerPoint(layer,p));
+    });
+    layer.batchDraw();
+  });
+  if(!visible) return null;
+  return <Layer ref={layerRef} listening={true}>
+    {anchors.map(a=><Circle key={a.id} anchorId={a.id}
+      radius={6} hitStrokeWidth={14} fill="green" stroke="black" strokeWidth={1}
+      listening={true} draggable={isEditor && !placementNodeId}
+      onMouseDown={e=>{e.cancelBubble=true;}}
+      onClick={e=>{e.cancelBubble=true;if(e.evt.button===0) onAnchorClick?.(a);}}
+      onContextMenu={e=>{e.evt.preventDefault();e.cancelBubble=true;onAnchorContextMenu?.(e,a);}}
+      dragBoundFunc={p=>{
+        const shape=shapesRef.current.get(a.parentId);
+        const hit=shape && projectToSegment(shape,a.segmentId,p);
+        return hit?.point ?? pointAtFallback(a,p);
+      }}
+      onDragEnd={e=>{
+        e.cancelBubble=true;
+        if(isEditor) moveAnchor(a.id,shapesRef.current.get(a.parentId),e.target.getAbsolutePosition());
+      }}/>) }
+  </Layer>;
+  function pointAtFallback(a,p){
+    const marker=layerRef.current?.getChildren().find(m=>m.getAttr('anchorId')===a.id);
+    return marker?.getAbsolutePosition() ?? p;
+  }
+}
+
+Підключити останнім інтерактивним шаром Stage:
+<AnchorLayer shapesRef={shapesRef} geometryRevision={geometryRevision}
+  isEditor={isEditor} visible={isEditor || isAddingConnector}
+  placementNodeId={placementNodeId} onAnchorContextMenu={openAnchorMenu}
+  onAnchorClick={handleAnchorClick}/>
+
+geometryRevision та nodes забезпечують повторний render після реєстрації та оновлення Store. При імперативному drag/transform фігури викликати bumpGeometry (краще через requestAnimationFrame) або синхронізувати маркери і router напряму. При zoom/pan, якщо всі шари мають однаковий Stage transform, маркери рухаються разом; якщо трансформується тільки NodeLayer — викликати bumpGeometry. Для live connector preview при drag анкора передати тимчасовий canvasPoint у router; після dragEnd router читає новий t. Не зберігати preview в БД. При втраті прав під час drag скасувати drag та відновити позицію зі Store.
+
+7. MUI меню — використовувати одне джерело стану
+<Menu open={Boolean(menu)} onClose={()=>setMenu(null)}
+  anchorReference="anchorPosition"
+  anchorPosition={menu ? {top:menu.clientY,left:menu.clientX}:undefined}>
+  {menu?.kind==='node' && <MenuItem onClick={()=>onAdd(menu)}>Додати анкорну точку</MenuItem>}
+  {menu?.kind==='anchor' && <MenuItem onClick={()=>{
+    const id=menu.anchorId; setMenu(null);
+    if(!isEditor) return;
+    try {deleteAnchorSafe(id);} catch(err){window.alert(err.message);}
+  }}>Видалити анкор</MenuItem>}
+</Menu>
+
+// Безпечна політика за замовчуванням: не видаляти зайнятий анкор.
+export function deleteAnchorSafe(id){
+  const s=useCanvasStore.getState();
+  if(s.connectors.some(c=>c.start?.anchorId===id || c.end?.anchorId===id))
+    throw Error('Спочатку від’єднайте конектор від анкора');
+  // Якщо edges теж посилаються на анкори — перевірити їх тут за реальною моделлю.
+  useCanvasStore.setState(state=>({anchors:state.anchors.filter(a=>a.id!==id),
+    selectedAnchorId:state.selectedAnchorId===id?null:state.selectedAnchorId}));
+}
+
+Якщо є Undo/Redo, провести операцію через наявний command/history API. Якщо потрібне каскадне видалення — MUI Dialog і одна атомарна операція з усіма залежностями. На API перевірити права та цілісність зв’язків.
+
+8. Якщо правий клік досі не працює
+- Не приховувати AnchorLayer одразу при виході курсора з node: анкор є окремим hit target. У режимі редактора тимчасово показати всі анкори.
+- Layer та його предки мають listening=true. PaperLayer/preview поверх анкорів повинні мати listening=false, якщо декоративні.
+- Перевірити, чи викликається onContextMenu на Circle. Додати console.log('anchor context',a.id,e.target.getClassName()).
+- На Stage тимчасово додати onContextMenu={e=>console.log('stage context',e.target.getClassName())}. Якщо подія анкора спрацювала і cancelBubble=true, Stage її не отримає — це нормально.
+- Для hit graph: stage.getIntersection(stage.getPointerPosition()) має повернути Circle з anchorId. Якщо повертає Rect/інший Layer, перевірити z-order, listening та visible. Якщо native contextmenu перехоплюється DOM overlay, перевірити pointer-events і capture listeners.
+- Не викликати загальний closeMenu на будь-який mousedown без перевірки button. Не використовувати одночасно окремі node/anchor меню з конфліктним станом.
+
+9. Діагностика closestSegment
+const p=stageRef.current.getPointerPosition();
+const shape=shapesRef.current.get(nodeId);
+console.log('pointer canvas',p,'shape',shape?.getClassName());
+console.table(getSegments(shape).map(s=>{
+  const r=projectToSegment(shape,s.id,p);
+  return {side:s.id,rawT:r?.rawT,t:r?.t,distance:Math.sqrt(r?.distance2??Infinity),x:r?.point.x,y:r?.point.y};
+}));
+
+Якщо rawT постійно <0 або >1, перевірити, що p не був перетворений двічі. Якщо відстані великі — перевірити ref, zoom/pan та фактичну геометрію. Якщо клік точно в куті — t=0 або 1 є правильним. threshold=16 canvas px — обрана UX-константа, змінюється за потреби. CSS transform контейнера може змінити фізичний розмір цього допуску.
+
+10. Перевірки
+Rect у canvas від (100,100) до (300,200): (95,140) -> left,t=.4; (305,175) -> right,t=.75; (160,95) -> top,t=.3; (240,205) -> bottom,t=.7. Клік далеко від фігури не створює анкор. Перевірити ті ж точки після zoom .5/2, pan, rotation 90, mirror. Drag left не переходить на top/bottom; за межами відрізка t=0/1. Правий клік на вільному анкорі відкриває тільки його меню; видалення прибирає маркер; зайнятий анкор не видаляється. Viewer не створює/не видаляє. Save/reopen зберігає segmentId,t. Перевірити існуючі конектори після зміни сигнатури anchorPosition: передавати shape, а не node. Якщо router працює в іншому шарі, застосувати toLayerPoint саме до нього.
+
+11. Межі пакета
+Попередній TXT перевірено, але фактичний RectangleElement, Stage, canvasController та поточний код меню не надані. Це узгоджений patch-приклад, а не перевірений у твоєму застосунку diff. Зміни БД не потрібні. Підтримка складних фігур та live routing залежить від наявних адаптерів. Не залишати старі й нові функції з однаковими назвами. Права редактора перевіряти також на сервері.

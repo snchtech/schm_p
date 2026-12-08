@@ -1,0 +1,231 @@
+Так, цілком імовірно, що основна проблема саме у функції `worldCoordinate` та її взаємодії з `AnchorLayer`.
+
+Особливо враховуючи, що в тебе `AnchorLayer` є окремим шаром у `EditorCanvas`, а не дочірнім компонентом конкретного `Node`.
+
+Саме змішування систем координат може пояснити обидві проблеми:
+
+- `closestSegment` визначає неправильну сторону прямокутника;
+- значення `t` виходить за межі `[0, 1]`, тому анкор додається на початку або в кінці сегмента.
+
+## **1. Які системи координат необхідно розділити**
+
+Screen → World → Node local → проєкція на сегмент → t
+
+| Система координат      | Призначення                                         |
+| ---------------------- | --------------------------------------------------- |
+| Screen / Stage pointer | Фактичне місце курсора в контейнері Konva           |
+| World                  | Координати об'єктів схеми без zoom та pan           |
+| Node local             | Координати відносно конкретної фігури               |
+| AnchorLayer local      | Координати для відображення анкорів в окремому шарі |
+
+Твоя функція `worldCoordinate`, найімовірніше, виконує тільки перший етап перетворення — зі Screen у World. Але для `closestSegment` цього недостатньо, якщо сегменти описані в локальних координатах фігури.
+
+## **2. Що саме потрібно перевірити у worldCoordinate**
+
+Припускаю, що зараз твоя функція виглядає приблизно так:
+
+```
+const worldCoordinate = (stage) => {
+    const pointer = stage.getPointerPosition();
+
+    return {
+        x: (pointer.x - stage.x()) / stage.scaleX(),
+        y: (pointer.y - stage.y()) / stage.scaleY()
+    };
+};
+```
+
+Якщо масштабування та зміщення реалізовані на рівні Stage, ця функція може бути цілком правильною.
+
+Але я перевірив попередній пакет `anchor_fixes.txt`. У ньому `closestSegment(shape, p)` вже використовує `getAbsoluteTransform()` для переведення геометрії фігури в координати полотна.
+
+Тобто, якщо ти викликаєш його так:
+
+```
+const point = worldCoordinate(stage);
+
+const result = closestSegment(shape, point);
+```
+
+то це, найімовірніше, і є причиною помилки.
+
+Ти порівнюєш координати сегментів з урахуванням zoom та pan із координатами курсора без zoom та pan.
+
+### **Правильний виклик для останнього пакета**
+
+```
+const point = stage.getPointerPosition();
+
+const result = closestSegment(shape, point);
+```
+
+**Не потрібно застосовувати&#x20;**`worldCoordinate`**&#x20;перед викликом&#x20;**`closestSegment`**&#x20;з останнього пакета.**
+
+Це не означає, що потрібно видалити `worldCoordinate` з проєкту. Вона надалі потрібна для інших операцій редактора.
+
+## **3. Як правильно організувати AnchorLayer**
+
+Якщо твоя структура приблизно така:
+
+```
+<Stage
+    ref={stageRef}
+    x={stagePosition.x}
+    y={stagePosition.y}
+    scaleX={zoom}
+    scaleY={zoom}
+>
+    <PaperLayer />
+
+    <EdgesLayer />
+
+    <NodesLayer />
+
+    <AnchorLayer />
+</Stage>
+```
+
+то це цілком правильна архітектура. Переносити анкори всередину графічних компонентів не потрібно.
+
+Але потрібно враховувати, що координати, отримані через `getAbsoluteTransform()`, не можна безпосередньо передавати в `x` та `y` анкора, оскільки Stage повторно застосує до них масштабування.
+
+Для цього рекомендую використовувати універсальні функції перетворення координат.
+
+### **coordinateUtils.js**
+
+```
+export const absoluteToLocal = (target, point) => {
+    return target
+        .getAbsoluteTransform()
+        .copy()
+        .invert()
+        .point(point);
+};
+
+export const localToAbsolute = (target, point) => {
+    return target
+        .getAbsoluteTransform()
+        .point(point);
+};
+
+export const localToLocal = (source, target, point) => {
+    const absolute = localToAbsolute(source, point);
+
+    return absoluteToLocal(target, absolute);
+};
+```
+
+Ці функції враховуватимуть:
+
+- zoom;
+- pan;
+- rotation;
+- scale;
+- offset;
+- вкладені Group;
+- трансформації Layer.
+
+## **4. Як має відбуватися створення анкора**
+
+```
+const handleAddAnchor = (nodeId) => {
+    const stage = stageRef.current;
+
+    const shape = shapesRef.current.get(nodeId);
+
+    if (!stage || !shape) return;
+
+    const pointer = stage.getPointerPosition();
+
+    if (!pointer) return;
+
+    const result = closestSegment(shape, pointer);
+
+    if (!result) return;
+
+    console.log("Closest segment:", result);
+
+    // Далі передаємо segmentId і t
+    // у метод створення анкора.
+};
+```
+
+Важливо: якщо анкор створюється безпосередньо з контекстного меню MUI, потрібно зберегти координати початкового правого кліку під час відкриття меню, а не отримувати їх повторно під час вибору пункту меню.
+
+Наприклад:
+
+```
+const handleNodeContextMenu = (e, nodeId) => {
+    e.evt.preventDefault();
+    e.cancelBubble = true;
+
+    const stage = e.target.getStage();
+    const pointer = stage.getPointerPosition();
+
+    if (!pointer) return;
+
+    setContextMenu({
+        type: "node",
+        nodeId,
+
+        // Для геометрії Konva
+        canvasPoint: { ...pointer },
+
+        // Для позиціонування MUI Menu
+        mouseX: e.evt.clientX,
+        mouseY: e.evt.clientY
+    });
+};
+```
+
+Таким чином, координати для MUI Menu та координати для створення анкора будуть незалежними.
+
+## **5. Чому анкор може додаватися на початку або в кінці сегмента**
+
+Ось інтерактивний приклад того, що відбувається при змішуванні координат.
+
+Zoom
+
+**150%**
+
+Pan
+
+**60 px**
+
+Використовувати узгоджені координати
+
+Очікуване t
+
+# **0.45**
+
+Розраховане t
+
+# **1.23**
+
+Після clamp01
+
+# **1.00**
+
+Спрощена демонстрація. При правильному перетворенні координат зміна zoom та pan не впливає на відносне положення анкора.
+
+Тому я б не змінював саму математичну формулу `closestSegment`, доки не перевірено системи координат.
+
+## **6. Що мені потрібно від тебе для остаточного виправлення**
+
+Надішли мені актуальні фрагменти таких файлів:
+
+| Файл або функція       | Що потрібно перевірити                |
+| ---------------------- | ------------------------------------- |
+| `EditorCanvas.jsx`     | Stage, zoom, pan, порядок шарів       |
+| `worldCoordinate`      | Перетворення координат                |
+| `RectangleElement.jsx` | Фактичний початок локальних координат |
+| `AnchorLayer.jsx`      | Позиціонування анкорів                |
+| `closestSegment`       | У якій системі координат працює метод |
+| `handleContextMenu`    | Передавання координат кліку           |
+| `createAnchor`         | Розрахунок та збереження `t`          |
+
+Можна просто скопіювати ці фрагменти в один TXT-файл.
+
+**Я б зараз не переписував увесь пакет.** Є велика ймовірність, що достатньо виправити передавання координат у двох-трьох місцях і залишити всю іншу архітектуру без змін, включно із Zustand, структурою анкорів та Oracle.
+
+Поки що це діагноз на основі попереднього пакета коду, оскільки фактичної реалізації твоєї функції `worldCoordinate` я ще не бачив.
