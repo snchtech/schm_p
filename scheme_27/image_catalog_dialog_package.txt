@@ -1,0 +1,1070 @@
+АЛЬБОМ СХЕМ
+ПАКЕТ ДОПРАЦЮВАНЬ: ВСТАВЛЕННЯ ЗОБРАЖЕННЯ ЧЕРЕЗ TOOLBAR + CANVAS + MUI DIALOG
+Next.js / React Konva / Zustand / MUI / Express / Oracle 21c
+JavaScript (.js, .jsx). Дата: 10.12.2026.
+
+Цей пакет — доповнення до imported_graphics_package.txt від 29.11.2026.
+Використовуємо наявні insertGraphic(item, point), ImageElement, геометрію
+анкорів, файлові ресурси, API та snapshot із попереднього пакета.
+Кожен блок FILE виділіть в окремий файл. Шляхи зіставте зі своїм FSD.
+
+1. UX І СЦЕНАРІЙ
+
+  1. У Toolbar є одна кнопка з іконкою ImageOutlined і tooltip
+     «Додати зображення». Решта кнопок і бібліотека кодових вузлів існують
+     у своїй чинній структурі.
+  2. Натискання переводить редактор у tool = 'insert-image'.
+     Кнопка підсвічена, курсор crosshair. Коротка підказка над полотном.
+  3. Клік на аркуші фіксує координати центра майбутнього вузла у world.
+     Координати фіксуються саме в цей момент, до відкриття Dialog.
+  4. Відкривається каталог (maxWidth=lg). Є пошук, сітка великих карток
+     з мініатюрами (contain), посторінковий перегляд, праве велике прев'ю.
+     На вузькому екрані — fullScreen Dialog, панель деталей під каталогом.
+  5. Користувач обирає картку. Справа — повнорозмірне зображення, назва,
+     формат, розміри, кількість шаблонних анкорів і розмір на аркуші.
+  6. «Додати на схему» доступно після завантаження і декодування прев'ю.
+     Створюємо node + його анкори однією наявною дією insertGraphic.
+     Dialog закривається, інструмент повертається у звичайний режим,
+     новий вузол виділяється.
+  7. «Скасувати» або Escape — вихід із режиму без створення вузла.
+     При втраті права редагування операція також скасовується.
+
+Контракт API попереднього пакета:
+GET /api/graphics/catalog -> [{id,title,assetId,width,height,defaultWidth,templateAnchors}]
+GET /api/graphics/assets/:id -> bytes (авторизований запит, Blob).
+Новий UI відразу працює з цим контрактом. Опційно нижче додається thumb API.
+
+Архітектура:
+features/canvas/insert-image/
+  model/useImageInsertion.js
+  ui/ImageToolButton.jsx
+  ui/ImagePlacementOverlay.jsx
+  ui/ImageCatalogDialog.jsx
+  lib/useGraphicPreview.js
+
+Збереження стану:
+• Центральний activeTool / setActiveTool керує режимом редактора.
+• pendingPoint живе локально в hook EditorCanvas.
+• Стан пошуку, сторінки та вибору живе в Dialog.
+• useCanvasStore.nodes містить лише готові вставлені об'єкти.
+• useCanvasStore.anchors містить окремі анкори. ID каталогу/ресурсу
+  зберігаються у вузлі; URL.createObjectURL існує тільки в пам'яті браузера.
+• Кожна вставка — новий node.id і нові anchor.id.
+• Для існуючої редакції схеми втрата edit lock має змінювати canEdit.
+
+2. НОВИЙ TOOLBAR
+
+===== FILE features/canvas/insert-image/ui/ImageToolButton.jsx =====
+'use client'
+
+import { IconButton, Tooltip } from '@mui/material'
+import ImageOutlinedIcon from '@mui/icons-material/ImageOutlined'
+
+export default function ImageToolButton({ active, disabled, onClick }) {
+  return (
+    <Tooltip title={active ? 'Скасувати додавання зображення' : 'Додати зображення'}>
+      <span>
+        <IconButton
+          aria-label="Додати зображення"
+          aria-pressed={active}
+          color={active ? 'primary' : 'default'}
+          disabled={disabled}
+          onClick={onClick}
+          sx={{
+            width: 38,
+            height: 38,
+            borderRadius: 1,
+            bgcolor: active ? 'action.selected' : 'transparent',
+          }}
+        >
+          <ImageOutlinedIcon fontSize="small" />
+        </IconButton>
+      </span>
+    </Tooltip>
+  )
+}
+
+Залежності: @mui/material і @mui/icons-material (та emotion, як у вашому
+проєкті). Додайте @mui/icons-material тієї ж major-версії, що й MUI,
+якщо пакет ще не встановлений.
+
+3. РЕЖИМ ВСТАВЛЕННЯ І ФІКСАЦІЯ WORLD POINT
+
+===== FILE features/canvas/insert-image/model/useImageInsertion.js =====
+'use client'
+
+import { useEffect, useRef, useState } from 'react'
+
+export const IMAGE_TOOL = 'insert-image'
+
+export function useImageInsertion({
+  activeTool, setActiveTool, selectTool = 'select', canEdit, schemeKey,
+  viewportRef, insertGraphic, onInserted,
+}) {
+  // request пам'ятає саме аркуш/версію, на якій користувач клікнув.
+  const [request, setRequest] = useState(null)
+  const requestRef = useRef(null)
+  const placing = canEdit && activeTool === IMAGE_TOOL && !request
+  const open = Boolean(canEdit && activeTool === IMAGE_TOOL &&
+    request && request.schemeKey === schemeKey)
+
+  function clearRequest() {
+    requestRef.current = null
+    setRequest(null)
+  }
+
+  function cancel() {
+    clearRequest()
+    if (activeTool === IMAGE_TOOL) setActiveTool(selectTool)
+  }
+
+  // Якщо користувач обрав інший інструмент, утратив lock або змінив схему.
+  useEffect(() => {
+    if (!canEdit || activeTool !== IMAGE_TOOL) {
+      requestRef.current = null
+      setRequest(null)
+      if (!canEdit && activeTool === IMAGE_TOOL) setActiveTool(selectTool)
+      return
+    }
+    if (request && request.schemeKey !== schemeKey) {
+      requestRef.current = null
+      setRequest(null)
+      setActiveTool(selectTool)
+    }
+  }, [canEdit, activeTool, schemeKey, request, setActiveTool, selectTool])
+
+  useEffect(() => {
+    // Коли відкритий MUI Dialog, Escape опрацьовує його onClose.
+    if (!placing) return
+    function onKey(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setActiveTool(selectTool)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [placing, setActiveTool, selectTool])
+
+  function toggleTool() {
+    if (!canEdit) return
+    if (activeTool === IMAGE_TOOL) return cancel()
+    clearRequest()
+    setActiveTool(IMAGE_TOOL)
+  }
+
+  function pickCanvasPoint({
+    event, snapPoint = point => point,
+  }) {
+    // Негайна перевірка через ref захищає від подвійного click/tap
+    // до наступного рендеру React.
+    if (!canEdit || activeTool !== IMAGE_TOOL || requestRef.current) return false
+    if (event.evt?.button != null && event.evt.button !== 0) return false
+
+    // viewportRef — Group, у координатах якого лежать nodes і page.
+    const world = viewportRef.current?.getRelativePointerPosition()
+    if (!world || !Number.isFinite(world.x) || !Number.isFinite(world.y)) return false
+    const point = snapPoint({ x: world.x, y: world.y })
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return false
+
+    const next = { schemeKey, point: { x: point.x, y: point.y } }
+    requestRef.current = next
+    setRequest(next)
+    event.cancelBubble = true
+    return true
+  }
+
+  function confirm(item) {
+    const current = requestRef.current
+    if (!canEdit || activeTool !== IMAGE_TOOL || !current ||
+        current.schemeKey !== schemeKey) return false
+    if (!item?.id || !item?.assetId || !(item.width > 0) || !(item.height > 0)) {
+      throw new Error('Каталог повернув некоректний елемент')
+    }
+
+    // insertGraphic синхронно додає node та anchors у Zustand.
+    // Не викликайте окремий save по одному node.
+    requestRef.current = null
+    let id
+    try {
+      id = insertGraphic(item, current.point)
+      if (!id) throw new Error('Не вдалося вставити зображення')
+    } catch (error) {
+      // insertGraphic має бути атомарною операцією: помилка до зміни store.
+      requestRef.current = current
+      throw error
+    }
+    setRequest(null)
+    setActiveTool(selectTool)
+    onInserted?.(id)
+    return true
+  }
+
+  return {
+    active: activeTool === IMAGE_TOOL,
+    placing,
+    open,
+    pendingPoint: open ? request.point : null,
+    toggleTool,
+    pickCanvasPoint,
+    confirm,
+    cancel,
+  }
+}
+
+===== FILE features/canvas/insert-image/ui/ImagePlacementOverlay.jsx =====
+'use client'
+
+import { useEffect } from 'react'
+import { Rect } from 'react-konva'
+
+export default function ImagePlacementOverlay({
+  placing, page, stageRef, onPick,
+}) {
+  useEffect(() => {
+    if (!placing) return
+    const container = stageRef.current?.container()
+    if (!container) return
+    const previous = container.style.cursor
+    container.style.cursor = 'crosshair'
+    return () => { container.style.cursor = previous }
+  }, [placing, stageRef])
+
+  if (!placing) return null
+  return (
+    <Rect
+      x={page.x ?? 0}
+      y={page.y ?? 0}
+      width={page.width}
+      height={page.height}
+      fill="rgba(0,0,0,0)"
+      listening
+      onMouseDown={event => { if (event.evt.button === 0) event.cancelBubble = true }}
+      onTouchStart={event => { event.cancelBubble = true }}
+      onClick={onPick}
+      onTap={onPick}
+      onDblClick={event => { event.cancelBubble = true }}
+      onContextMenu={event => {
+        event.evt.preventDefault()
+        event.cancelBubble = true
+      }}
+    />
+  )
+}
+
+Прозорий Rect є тимчасовим інструментальним шаром у координатах аркуша.
+Він лежить над nodes/edges/anchors, щоб клік не виділяв об'єкт або анкор.
+Якщо у вас окремі Konva.Layer, overlay має бути останнім у порядку малювання
+і мати таку ж трансформацію, як вузли. Не додавайте Rect до nodes або snapshot.
+Якщо Stage має draggable/pan або прямі DOM-обробники pointerdown, тимчасово
+заблокуйте pan/selection rectangle при placing. Wheel zoom можна лишити,
+якщо він не конфліктує з вашою логікою, до кліку по аркушу.
+
+Увага щодо координат:
+• stage.getPointerPosition() — позиція відносно Stage, ще не world.
+• viewport.getRelativePointerPosition() враховує повний ланцюжок
+  трансформацій. Якщо pan/zoom реалізований на Stage, а nodes без Group,
+  передайте stageRef як viewportRef.
+• Якщо у вас уже є worldCoordinate, яка враховує цей самий viewport і
+  зміщення аркуша, можете в pickCanvasPoint використати її замість
+  getRelativePointerPosition. Не застосовуйте обидва перетворення.
+• Якщо використовуєте snapToGrid, робіть його після перетворення у world.
+• x/y — центр node, як у попередньому пакеті; клік задає центр. Якщо у вашій
+  версії x/y є верхнім лівим кутом, один раз обчисліть x - width/2, y - height/2
+  у insertGraphic. Не віднімайте половини габаритів в обох місцях.
+
+4. КЛІЄНТ API (НЕОБХІДНИЙ МІНІМУМ)
+
+У попередньому frontend/importedGraphics/assetClient.js існує api.list()
+та api.asset(id, versionId, signal). Для підтримки скасування запиту
+змініть тільки list:
+
+  list: async signal =>
+    (await request('/graphics/catalog', { signal })).json(),
+
+Залиште asset() та upload() за чинним контрактом. Об'єкт api створюйте
+з useMemo, залежним від стабільного authenticatedFetch.
+При додаванні optional thumbnail API із секції 9 додайте ще метод:
+
+  thumbnail: async (id, signal) =>
+    (await request('/graphics/assets/' + encodeURIComponent(id) + '/thumbnail',
+      { signal })).blob(),
+
+Якщо thumbnail відсутній, компонент нижче користується api.asset().
+Отже frontend можна підключити раніше, ніж оптимізацію BLOB-прев'ю.
+
+===== FILE features/canvas/insert-image/lib/useGraphicPreview.js =====
+'use client'
+
+import { useEffect, useState } from 'react'
+
+export function useGraphicPreview(api, assetId, variant, enabled = true, retry = 0) {
+  const [state, setState] = useState(null)
+
+  useEffect(() => {
+    if (!assetId || !enabled) return
+    const controller = new AbortController()
+    let objectUrl = null
+    const key = { api, assetId, variant, retry }
+    setState({ ...key, status: 'loading' })
+
+    async function load() {
+      try {
+        const blob = variant === 'thumb' && api.thumbnail
+          ? await api.thumbnail(assetId, controller.signal)
+          : await api.asset(assetId, null, controller.signal)
+        if (controller.signal.aborted) return
+        if (!blob.type.startsWith('image/')) throw new Error('Невідомий формат')
+        objectUrl = URL.createObjectURL(blob)
+        // Перевірка фактичного декодування до показу кнопки «Додати».
+        const image = new window.Image()
+        image.src = objectUrl
+        await image.decode()
+        if (controller.signal.aborted) return
+        setState({ ...key, status: 'ready', url: objectUrl, mime: blob.type })
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setState({ ...key, status: 'error', message: error.message })
+        }
+      }
+    }
+    load()
+
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [api, assetId, variant, enabled, retry])
+
+  if (!enabled || !assetId) return { status: 'idle' }
+  if (state?.assetId !== assetId || state?.variant !== variant ||
+      state?.api !== api || state?.retry !== retry) return { status: 'loading' }
+  return state
+}
+
+5. MUI DIALOG КАТАЛОГУ
+
+===== FILE features/canvas/insert-image/ui/ImageCatalogDialog.jsx =====
+'use client'
+
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Alert, Box, Button, Card, CardActionArea, CardContent, Chip, CircularProgress,
+  Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton,
+  InputAdornment, Pagination, Paper, Skeleton, Stack, TextField, Typography,
+  useMediaQuery,
+} from '@mui/material'
+import { useTheme } from '@mui/material/styles'
+import SearchIcon from '@mui/icons-material/Search'
+import CloseIcon from '@mui/icons-material/Close'
+import ImageNotSupportedOutlinedIcon from '@mui/icons-material/ImageNotSupportedOutlined'
+import CheckCircleIcon from '@mui/icons-material/CheckCircle'
+import { useGraphicPreview } from '../lib/useGraphicPreview'
+
+const PAGE_SIZE = 12
+
+function searchable(item) {
+  return [item.title, item.category, item.code].filter(Boolean)
+    .join(' ').toLocaleLowerCase('uk-UA')
+}
+
+function previewBackground() {
+  const color = '#e9edf1'
+  return {
+    bgcolor: '#fff',
+    backgroundImage:
+      'linear-gradient(45deg, ' + color + ' 25%, transparent 25%),' +
+      'linear-gradient(-45deg, ' + color + ' 25%, transparent 25%),' +
+      'linear-gradient(45deg, transparent 75%, ' + color + ' 75%),' +
+      'linear-gradient(-45deg, transparent 75%, ' + color + ' 75%)',
+    backgroundSize: '16px 16px',
+    backgroundPosition: '0 0, 0 8px, 8px -8px, -8px 0px',
+  }
+}
+
+function PreviewSurface({ preview, title, height, onRetry }) {
+  return (
+    <Box sx={[
+      {
+        height, width: '100%', display: 'flex', alignItems: 'center',
+        justifyContent: 'center', overflow: 'hidden', position: 'relative',
+        p: 1.5, borderRadius: 1,
+      },
+      previewBackground,
+    ]}>
+      {preview.status === 'ready' ? (
+        <Box component="img" src={preview.url} alt={title}
+          sx={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+      ) : preview.status === 'error' ? (
+        <Stack alignItems="center" gap={0.5} sx={{ color: '#475569' }}>
+          <ImageNotSupportedOutlinedIcon />
+          <Typography variant="caption">Прев’ю недоступне</Typography>
+          {onRetry && <Button size="small" onClick={onRetry}>Повторити</Button>}
+        </Stack>
+      ) : (
+        <CircularProgress size={22} />
+      )}
+    </Box>
+  )
+}
+
+function GraphicCard({ item, api, selected, onSelect }) {
+  const preview = useGraphicPreview(api, item.assetId, 'thumb')
+  return (
+    <Card variant="outlined"
+      sx={{
+        minWidth: 0, borderRadius: 2,
+        borderColor: selected ? 'primary.main' : 'divider',
+        outline: selected ? '2px solid' : 'none',
+        outlineColor: 'primary.main',
+      }}
+    >
+      <CardActionArea
+        onClick={onSelect} aria-pressed={selected}
+        aria-label={'Вибрати ' + item.title}
+        sx={{ display: 'flex', flexDirection: 'column', height: '100%', alignItems: 'stretch' }}
+      >
+        <Box sx={{ position: 'relative', p: 1 }}>
+          <PreviewSurface preview={preview} title={item.title} height={125} />
+          {selected && <CheckCircleIcon color="primary"
+            sx={{ position: 'absolute', right: 15, top: 15, bgcolor: 'white', borderRadius: '50%' }} />}
+        </Box>
+        <CardContent sx={{ pt: 0, pb: 1.5, flex: 1, minWidth: 0 }}>
+          <Typography variant="body2" fontWeight={600}
+            sx={{ overflowWrap: 'anywhere', display: '-webkit-box',
+              WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', minHeight: 40 }}>
+            {item.title}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {item.width} × {item.height}
+          </Typography>
+          {item.category && <Typography display="block" variant="caption" color="text.secondary">
+            {item.category}
+          </Typography>}
+        </CardContent>
+      </CardActionArea>
+    </Card>
+  )
+}
+
+function formatName(mime) {
+  return ({ 'image/png': 'PNG', 'image/jpeg': 'JPEG', 'image/svg+xml': 'SVG' })[mime] ?? 'Зображення'
+}
+
+function DetailPane({ selected, preview, onRetry }) {
+  if (!selected) {
+    return (
+      <Paper variant="outlined" sx={{ p: 2, minHeight: 245, display: 'grid', placeItems: 'center' }}>
+        <Typography color="text.secondary" variant="body2" textAlign="center">
+          Виберіть зображення для детального перегляду.
+        </Typography>
+      </Paper>
+    )
+  }
+  const nodeWidth = selected.defaultWidth ?? 160
+  const nodeHeight = nodeWidth * selected.height / selected.width
+  return (
+    <Stack gap={1.5}>
+      <Paper variant="outlined" sx={{ p: 1 }}>
+        <PreviewSurface preview={preview} title={selected.title}
+          height={{ xs: 220, md: 300 }} onRetry={onRetry} />
+      </Paper>
+      <Typography variant="h6" sx={{ overflowWrap: 'anywhere' }}>{selected.title}</Typography>
+      <Stack direction="row" gap={0.75} flexWrap="wrap">
+        <Chip size="small" label={formatName(preview.mime ?? selected.mimeType)} />
+        <Chip size="small" variant="outlined" label={selected.width + ' × ' + selected.height} />
+        <Chip size="small" variant="outlined"
+          label={'Анкорів: ' + (selected.templateAnchors?.length ?? 0)} />
+      </Stack>
+      <Box>
+        <Typography variant="caption" color="text.secondary">Початковий розмір на схемі</Typography>
+        <Typography variant="body2">{Math.round(nodeWidth)} × {Math.round(nodeHeight)} од.</Typography>
+      </Box>
+    </Stack>
+  )
+}
+
+// Внутрішній компонент монтується тільки коли Dialog відкритий.
+// На кожне відкриття завантажується актуальний доступний каталог.
+function CatalogContent({ api, canEdit, onCancel, onConfirm, point }) {
+  const [catalog, setCatalog] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [listError, setListError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+  const [previewAttempt, setPreviewAttempt] = useState(0)
+  const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [selectedId, setSelectedId] = useState(null)
+  const detailsRef = useRef(null)
+  const theme = useTheme()
+  const narrow = useMediaQuery(theme.breakpoints.down('md'))
+
+  useEffect(() => {
+    const abort = new AbortController()
+    setLoading(true)
+    setListError('')
+    setCatalog([])
+    setPage(1)
+    setSelectedId(null)
+    api.list(abort.signal).then(items => {
+      if (!Array.isArray(items)) throw new Error('Некоректна відповідь каталогу')
+      if (!abort.signal.aborted) setCatalog(items)
+    }).catch(error => {
+      if (!abort.signal.aborted) setListError(error.message)
+    }).finally(() => {
+      if (!abort.signal.aborted) setLoading(false)
+    })
+    return () => abort.abort()
+  }, [api, attempt])
+
+  const filtered = useMemo(() => {
+    const words = query.trim().toLocaleLowerCase('uk-UA').split(/\s+/).filter(Boolean)
+    return catalog.filter(item => words.every(word => searchable(item).includes(word)))
+  }, [catalog, query])
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+  const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+  const selected = pageItems.find(item => item.id === selectedId)
+  const preview = useGraphicPreview(api, selected?.assetId, 'full', Boolean(selected), previewAttempt)
+  useEffect(() => {
+    if (narrow && selectedId) detailsRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [narrow, selectedId])
+  const validItem = Boolean(selected?.id && selected?.assetId &&
+    Number.isFinite(selected.width) && selected.width > 0 &&
+    Number.isFinite(selected.height) && selected.height > 0 &&
+    Number.isFinite(selected.defaultWidth ?? 160) && (selected.defaultWidth ?? 160) > 0)
+
+  function choose(item) {
+    setSelectedId(item.id)
+    setActionError('')
+    setPreviewAttempt(0)
+  }
+
+  function changeQuery(value) {
+    setQuery(value)
+    setPage(1)
+    setSelectedId(null)
+    setActionError('')
+  }
+
+  function changePage(event, value) {
+    setPage(value)
+    setSelectedId(null)
+    setActionError('')
+  }
+
+  function handleAdd() {
+    if (!canEdit || !validItem || preview.status !== 'ready') return
+    try {
+      if (!onConfirm(selected)) setActionError('Вставлення недоступне. Перевірте режим редагування.')
+    } catch (error) {
+      setActionError(error.message)
+    }
+  }
+
+  return (
+    <>
+      <DialogTitle sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+        <Box>
+          <Typography component="span" variant="h6">Додати зображення</Typography>
+          <Typography display="block" variant="body2" color="text.secondary">
+            Оберіть графічний елемент із бібліотеки
+          </Typography>
+        </Box>
+        <IconButton aria-label="Закрити" onClick={onCancel}><CloseIcon /></IconButton>
+      </DialogTitle>
+      <DialogContent dividers sx={{ minHeight: { md: 540 } }}>
+        <Box sx={{
+          display: 'grid',
+          gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(0, 1.65fr) minmax(0, 1fr)' },
+          gap: 2.5,
+        }}>
+          <Stack gap={1.5} minWidth={0}>
+            <TextField fullWidth size="small" label="Пошук у бібліотеці"
+              placeholder="Назва, код, категорія"
+              value={query} onChange={event => changeQuery(event.target.value)}
+              InputProps={{
+                startAdornment: <InputAdornment position="start"><SearchIcon fontSize="small" /></InputAdornment>,
+                endAdornment: query ? <InputAdornment position="end">
+                  <IconButton size="small" aria-label="Очистити пошук"
+                    onClick={() => changeQuery('')}><CloseIcon fontSize="small" /></IconButton>
+                </InputAdornment> : null,
+              }}
+            />
+            <Typography variant="body2" color="text.secondary" aria-live="polite">
+              {loading ? 'Завантаження каталогу…' : 'Знайдено: ' + filtered.length}
+            </Typography>
+            {listError && <Alert severity="error"
+              action={<Button color="inherit" size="small" onClick={() => setAttempt(value => value + 1)}>
+                Повторити
+              </Button>}>{listError}</Alert>}
+            <Box sx={{
+              display: 'grid',
+              gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(3, minmax(0, 1fr))' },
+              gap: 1.5,
+            }}>
+              {loading
+                ? Array.from({ length: 6 }, (_, index) =>
+                    <Skeleton key={index} variant="rounded" height={190} />)
+                : pageItems.map(item => <GraphicCard key={item.id} item={item} api={api}
+                    selected={item.id === selectedId} onSelect={() => choose(item)} />)}
+            </Box>
+            {!loading && !listError && filtered.length === 0 &&
+              <Alert severity="info">{catalog.length
+                ? 'За заданим пошуком зображень не знайдено.'
+                : 'У доступній бібліотеці ще немає зображень.'}</Alert>}
+            {pageCount > 1 && <Pagination count={pageCount} page={page}
+              size={narrow ? 'small' : 'medium'} siblingCount={0} boundaryCount={1}
+              color="primary" onChange={changePage} sx={{ alignSelf: 'center' }} />}
+          </Stack>
+          <Stack ref={detailsRef} gap={1} sx={{
+            minWidth: 0, alignSelf: 'start',
+            position: { md: 'sticky' }, top: { md: 0 },
+            borderLeft: { md: '1px solid' }, borderColor: { md: 'divider' }, pl: { md: 2.5 },
+          }}>
+            {narrow && <Divider />}
+            <Typography variant="subtitle2">Детальний перегляд</Typography>
+            <DetailPane selected={selected} preview={preview}
+              onRetry={() => setPreviewAttempt(value => value + 1)} />
+          </Stack>
+        </Box>
+        {actionError && <Alert severity="error" sx={{ mt: 2 }}>{actionError}</Alert>}
+      </DialogContent>
+      <DialogActions sx={{ px: 3, py: 1.5, flexWrap: 'wrap', gap: 1 }}>
+        {point && <Typography variant="caption" color="text.secondary" sx={{ mr: 'auto' }}>
+          Позиція на аркуші: X {Math.round(point.x)}, Y {Math.round(point.y)}
+        </Typography>}
+        <Button onClick={onCancel}>Скасувати</Button>
+        <Button variant="contained" onClick={handleAdd}
+          disabled={!canEdit || !validItem || preview.status !== 'ready'}>
+          Додати на схему
+        </Button>
+      </DialogActions>
+    </>
+  )
+}
+
+export default function ImageCatalogDialog({ open, ...props }) {
+  const theme = useTheme()
+  const fullScreen = useMediaQuery(theme.breakpoints.down('sm'))
+
+  return (
+    <Dialog open={open} fullWidth maxWidth="lg" fullScreen={fullScreen}
+      onClose={props.onCancel} aria-label="Каталог зображень">
+      {open && <CatalogContent {...props} />}
+    </Dialog>
+  )
+}
+
+6. ЯК ПІДКЛЮЧИТИ ДО EDITORCANVAS
+
+Нижче невеликий самодостатній каркас EditorCanvas, який показує всі точки
+підключення. Свої наявні PaperLayer, NodesLayer, EdgesLayer, AnchorLayer,
+конектори, трансформацію та панель інструментів передавайте/залишайте там
+само, де вони вже знаходяться. Не замінюйте весь існуючий EditorCanvas.
+Якщо central activeTool вже є в Zustand, беріть його та setter зі store,
+а не створюйте ще одну незалежну змінну.
+
+===== FILE features/canvas/EditorCanvasIntegration.jsx =====
+'use client'
+
+import { useCallback, useMemo, useRef, useState } from 'react'
+import { Alert, Box, Stack } from '@mui/material'
+import { Stage, Layer, Group } from 'react-konva'
+import ImageToolButton from './insert-image/ui/ImageToolButton'
+import ImagePlacementOverlay from './insert-image/ui/ImagePlacementOverlay'
+import ImageCatalogDialog from './insert-image/ui/ImageCatalogDialog'
+import { IMAGE_TOOL, useImageInsertion } from './insert-image/model/useImageInsertion'
+// Шлях адаптуйте до раніше встановленого assetClient.js.
+import { createGraphicsApi } from './importedGraphics/assetClient'
+
+export default function EditorCanvasIntegration({
+  useCanvasStore, authenticatedFetch, canEdit, schemeKey,
+  width, height, page, zoom, pan, onWheel,
+  activeTool, setActiveTool, onSelectNode, onCanvasClick, snapToGrid,
+  renderToolbar, renderCanvas,
+}) {
+  const stageRef = useRef(null)
+  const viewportRef = useRef(null)
+  const api = useMemo(
+    () => createGraphicsApi('/api', authenticatedFetch),
+    [authenticatedFetch],
+  )
+  const insertGraphic = useCallback((item, point) => {
+    return useCanvasStore.getState().insertGraphic(item, point)
+  }, [useCanvasStore])
+
+  const imageInsertion = useImageInsertion({
+    activeTool, setActiveTool, selectTool: 'select', canEdit, schemeKey,
+    viewportRef, insertGraphic, onInserted: onSelectNode,
+  })
+  const imageMode = activeTool === IMAGE_TOOL
+
+  function handlePick(event) {
+    imageInsertion.pickCanvasPoint({
+      event,
+      snapPoint: point => {
+        const snapped = snapToGrid ? snapToGrid(point) : point
+        // Snap біля краю не повинен виводити центр за межі аркуша.
+        const left = page.x ?? 0
+        const top = page.y ?? 0
+        return {
+          x: Math.max(left, Math.min(left + page.width, snapped.x)),
+          y: Math.max(top, Math.min(top + page.height, snapped.y)),
+        }
+      },
+    })
+  }
+
+  function handleCanvasClick(event) {
+    if (imageMode) return
+    onCanvasClick?.(event)
+  }
+
+  return (
+    <>
+      <Stack direction="row" spacing={0.5} alignItems="center">
+        {renderToolbar?.()}
+        <ImageToolButton
+          active={imageInsertion.active}
+          disabled={!canEdit}
+          onClick={imageInsertion.toggleTool}
+        />
+      </Stack>
+      {imageInsertion.placing && <Alert severity="info" sx={{ my: 0.5 }}>
+        Клікніть на аркуші, щоб вибрати місце зображення. Escape — скасувати.
+      </Alert>}
+      <Box sx={{ overflow: 'hidden' }}>
+        <Stage
+          ref={stageRef}
+          width={width}
+          height={height}
+          onClick={handleCanvasClick}
+          onTap={handleCanvasClick}
+          onWheel={imageInsertion.open ? undefined : onWheel}
+        >
+          <Layer>
+            <Group
+              ref={viewportRef}
+              x={pan.x} y={pan.y}
+              scaleX={zoom} scaleY={zoom}
+            >
+              {renderCanvas?.({
+                // Вузли та анкори на час вибору позиції також захищені overlay.
+                // Вимкніть selection rectangle, drag/pan і створення connectors.
+                imageMode,
+                canInteract: !imageMode,
+              })}
+              <ImagePlacementOverlay
+                placing={imageInsertion.placing}
+                page={page}
+                stageRef={stageRef}
+                onPick={handlePick}
+              />
+            </Group>
+          </Layer>
+        </Stage>
+      </Box>
+      {/* Важливо: MUI Dialog поза Stage, але в тому самому React дереві. */}
+      <ImageCatalogDialog
+        open={imageInsertion.open}
+        api={api}
+        canEdit={canEdit}
+        point={imageInsertion.pendingPoint}
+        onCancel={imageInsertion.cancel}
+        onConfirm={imageInsertion.confirm}
+      />
+    </>
+  )
+}
+
+У прикладі renderCanvas повертає Konva shapes/groups під Group. Якщо ваші
+власні компоненти повертають Layer, не вкладайте Layer у Group.
+Якщо ваш EditorCanvas має Stage з кількома Layer, порядок такий:
+
+  Stage (pan/zoom, якщо він належить Stage)
+    PaperLayer
+    EdgesLayer
+    NodesLayer
+    AnchorLayer
+    Layer інструмента (ImagePlacementOverlay у viewport координатах)
+
+У такому випадку Group у шарі інструмента та Group, який задає координати
+nodes, мають однакові pan/zoom/global origin; viewportRef вказує на Group
+вузлів. Розміщення overlay останнім перекриває hit graph інших фігур.
+Перевірте наявний onMouseDown/onPointerDown в EditorCanvas:
+  if (activeTool === IMAGE_TOOL) return
+додайте саме у свої обробники створення/виділення/панорамування, де потрібно.
+Ця перевірка не повинна блокувати ImagePlacementOverlay.handlePick.
+
+Якщо Toolbar та EditorCanvas — різні компоненти:
+  • activeTool і setActiveTool уже спільні в центральному store.
+  • У Toolbar просто встановлюйте IMAGE_TOOL, а повторний клік — 'select'.
+  • useImageInsertion і Dialog тримайте в EditorCanvas.
+  • За потреби useImageInsertion підніміть у спільний батьківський компонент
+    та передайте imageInsertion.toggleTool в Toolbar через props.
+  • На зміні аркуша/версії перестворюйте EditorCanvas з key = schemeKey
+    та скидайте activeTool на select у чинному обробнику переходу між схемами.
+    Наприклад schemeKey = documentId + ':' + versionId + ':' + pageId.
+    Не використовуйте timestamp, який змінюється при кожному автозбереженні.
+
+7. USECANVASSTORE ТА CANVASCONTROLLER
+
+Якщо вже підключений imageNodeActions із попереднього пакета, переписувати
+store не обов'язково. Потрібно лише викликати insertGraphic із hook після
+підтвердження Dialog.
+
+За бажанням додайте перевірку в самій дії insertGraphic, замінивши лише її
+тіло. Якщо у вас undo/redo, ця операція має бути одним history step.
+
+===== FILE features/canvas/insert-image/model/insertGraphicAction.js =====
+import { IMAGE_TYPE } from '../../importedGraphics/geometry'
+// geometry — наявний importedGraphics/geometry.js. Виправте шлях імпорту.
+
+export function insertGraphicAction(set, item, point) {
+  const width = item?.defaultWidth ?? 160
+  if (!item?.id || !item.assetId || !point ||
+      ![item.width, item.height, width, point.x, point.y].every(Number.isFinite) ||
+      item.width <= 0 || item.height <= 0 || width <= 0) {
+    throw new Error('Некоректні параметри графічного елемента')
+  }
+  const height = width * item.height / item.width
+  if (!Number.isFinite(height) || height <= 0) {
+    throw new Error('Некоректні габарити графічного елемента')
+  }
+  const node = {
+    id: crypto.randomUUID(),
+    type: IMAGE_TYPE,
+    catalogElementId: item.id,
+    assetId: item.assetId,
+    x: point.x, y: point.y,
+    width, height, rotation: 0,
+  }
+  const anchors = (item.templateAnchors ?? []).map(anchor => {
+    const { u, v, label } = anchor
+    if (![u, v].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
+      throw new Error('Некоректний шаблонний анкор')
+    }
+    return {
+      id: crypto.randomUUID(), parentId: node.id,
+      positionKind: 'image-uv', u, v, label,
+    }
+  })
+  set(state => ({
+    nodes: [...state.nodes, node],
+    anchors: [...state.anchors, ...anchors],
+  }))
+  return node.id
+}
+
+Інтеграція у useCanvasStore (у вашому наявному create):
+  insertGraphic: (item, point) => insertGraphicAction(set, item, point),
+
+Якщо хочете централізувати бізнес-операції в canvasController:
+  insertGraphic(item, point) {
+    return useCanvasStore.getState().insertGraphic(item, point)
+  },
+
+і в EditorCanvasIntegration замість прямого виклику store передайте wrapper
+на canvasController.insertGraphic. Перевірка редактора/lock і транзакція
+пакетного збереження лишаються в чинному механізмі.
+
+Приклад збереженого вузла:
+{
+  "id": "n-101",
+  "type": "imported-graphic",
+  "catalogElementId": "catalog-41",
+  "assetId": "asset-92",
+  "x": 430,
+  "y": 280,
+  "width": 160,
+  "height": 80,
+  "rotation": 0
+}
+
+Приклад анкора, скопійованого з шаблону або доданого через контекстне меню:
+{
+  "id": "a-7",
+  "parentId": "n-101",
+  "positionKind": "image-uv",
+  "u": 0.25,
+  "v": 0.5
+}
+
+Це той самий формат snapshot, що був до зміни UI.
+Після вибору нічого окремо в Oracle записувати не потрібно.
+Під час «Зберегти схему» поточний pipeline записує snapshot і syncGraphicReferences
+у транзакції. Зображення відображається через наявний ImageElement за assetId.
+SVG/PDF exporter працює з node.type і assetId, тому спосіб вибору елемента
+не впливає на експорт.
+
+8. ЩО ВАРТО ВРАХУВАТИ В UX
+
+• Мініатюри: objectFit='contain' і нейтральний фон для PNG/SVG з прозорістю.
+  Не обрізайте зображення (cover), оскільки потрібно бачити всі патрубки,
+  символи й точки підключення. Зображення в деталях показуйте в повному вигляді.
+• Назва, код обладнання/типового символу та категорія допомагають при пошуку.
+  UI вже шукає за title/category/code. Якщо Oracle повертає тільки title,
+  пошук працює за назвою. Щоб підключити категорії й коди, розширте catalog
+  metadata; не зберігайте їх обов'язково у вузлах.
+• Вибір позиції до модального вікна дозволяє одразу вставити потрібний
+  елемент. Після закриття Dialog не використовуйте нову позицію Pointer.
+• Не дозволяйте іншим інструментам активуватися одночасно: конектор, ZVT,
+  додавання анкора, рамкове виділення, drag/pan.
+• Для Editor/Reader кнопка підтримує disabled. Якщо lock втрачено при
+  відкритій модалці, Dialog закривається. Backend перевіряє lock/role на save.
+• Порожній каталог, пошук без результатів, недоступний файл і 403 — різні
+  стани UI. Вибір зламаної мініатюри можна повторити в деталях; лише готове
+  велике прев'ю дозволяє вставку.
+• На вузькому екрані Dialog fullScreen; користувач може прокрутити каталог
+  до подробиць; при виборі картки панель деталей автоматично прокручується
+  у видиму область. Для планшетів можна збільшити висоту карток.
+• Зробіть розумні назви й однакові масштаби прев'ю. Однаковий файл може
+  мати декілька записів каталогу з різними defaultWidth/templateAnchors.
+  Ключ для вибору картки — item.id, а для завантаження файлу — assetId.
+• Не передавайте токен у src картинки чи query string. Авторизований fetch
+  отримує Blob, а компонент створює та прибирає object URL.
+• Якщо у вас сотні елементів, сторінки по 12 обмежують кількість одночасних
+  прев'ю. Якщо тисячі — перенесіть пошук і пагінацію metadata в SQL
+  (WHERE зі scope та query, ORDER BY title,id, OFFSET/FETCH).
+• Завантаження зображення до каталогу як адміністративна операція може
+  залишатися в окремій сторінці/діалозі публікації. У редакторі користувачу
+  достатньо вибору готового елемента. Старий GraphicsPanel можна залишити
+  на сторінці управління файлами.
+• Якщо потрібно вставляти вузол декілька разів поспіль, надалі можна
+  підтримати окрему команду «Повторити вставлення останнього». Зараз
+  одна підтверджена операція створює один node.
+
+9. ОПЦІЙНЕ, АЛЕ РЕКОМЕНДОВАНЕ: API МІНІАТЮР
+
+Базовий Dialog працює з чинним /catalog і /assets/:id, тому міняти БД
+для цього UX обов'язково не потрібно. Проте з великими файлами мініатюри
+краще підготувати заздалегідь. Наступний блок для таблиці ag_asset.
+Якщо в проєкті використовуєте file_assets, додайте відповідну колонку
+або окрему таблицю похідних файлів за тим самим assetId.
+
+===== FILE backend/graphics/thumbnailMigration.sql =====
+ALTER TABLE ag_asset ADD (thumbnail BLOB);
+
+-- Зберігаємо PNG-прев'ю до 360 × 360 із прозорістю.
+-- Додається один thumbnail на asset, а не на екземпляр node.
+
+===== FILE backend/graphics/thumbnail.js =====
+import sharp from 'sharp'
+
+export async function makeThumbnail(bytes) {
+  return sharp(bytes, { limitInputPixels: 24_000_000 })
+    .resize(360, 360, { fit: 'inside', withoutEnlargement: false })
+    .png()
+    .toBuffer()
+}
+
+===== FILE backend/graphics/thumbnailRepository.js =====
+import oracledb from 'oracledb'
+
+export async function readThumbnail(conn, assetId) {
+  const result = await conn.execute(
+    'SELECT thumbnail "bytes" FROM ag_asset WHERE id = :id',
+    { id: assetId },
+    {
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
+      fetchTypeHandler: metadata => metadata.name === 'bytes'
+        ? { type: oracledb.BUFFER } : undefined,
+    },
+  )
+  return result.rows[0]?.bytes ?? null
+}
+
+export async function saveThumbnailIfMissing(conn, assetId, bytes) {
+  await conn.execute(
+    'UPDATE ag_asset SET thumbnail = :bytes WHERE id = :id AND thumbnail IS NULL',
+    { id: assetId, bytes: { val: bytes, type: oracledb.BLOB } },
+  )
+}
+
+===== FILE backend/graphics/thumbnailRoute.js =====
+import { canReadAsset, readAsset } from './repository.js'
+import { readThumbnail, saveThumbnailIfMissing } from './thumbnailRepository.js'
+import { makeThumbnail } from './thumbnail.js'
+
+export function createThumbnailHandler(pool, getScope) {
+  return async (req, res) => {
+    const assetId = req.params.id
+    let thumbnail
+    let original
+    const conn = await pool.getConnection()
+    try {
+      // Каталог: тільки доступні активні елементи підрозділу.
+      if (!await canReadAsset(conn, assetId, getScope(req), null)) {
+        return res.status(404).json({ message: 'Зображення недоступне' })
+      }
+      thumbnail = await readThumbnail(conn, assetId)
+      if (!thumbnail) original = await readAsset(conn, assetId)
+    } finally {
+      await conn.close()
+    }
+
+    if (!thumbnail) {
+      if (!original) return res.status(404).json({ message: 'Зображення недоступне' })
+      // Старі записи: lazy підготовка прев'ю. Важкообчислюваний resize
+      // виконується після закриття першого Oracle connection.
+      // original.bytes — already normalized PNG/JPEG/SVG.
+      thumbnail = await makeThumbnail(original.bytes)
+      const writer = await pool.getConnection()
+      try {
+        await saveThumbnailIfMissing(writer, assetId, thumbnail)
+        await writer.commit()
+      } catch (error) {
+        await writer.rollback()
+        throw error
+      } finally {
+        await writer.close()
+      }
+    }
+
+    res.set({
+      'Content-Type': 'image/png',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-cache',
+    }).send(thumbnail)
+  }
+}
+
+Додайте в чинний router.js після requireUser і перед error middleware:
+
+  import { createThumbnailHandler } from './thumbnailRoute.js'
+  router.get('/assets/:id/thumbnail', route(createThumbnailHandler(pool, getScope)))
+
+Потім додайте api.thumbnail із секції 4. Зауваження:
+• Sharp уже використовувався для normalizeImage. Потік створення thumbnail
+  має брати оброблені байти, а не неперевірений SVG із multipart.
+• Бажано заповнювати thumbnail одразу після публікації нових ресурсів:
+  в існуючому POST /catalog обчисліть bytes = await makeThumbnail(image.bytes)
+  перед відкриттям connection. Після createCatalogItem і до commit викличте
+  saveThumbnailIfMissing(conn, item.assetId, bytes). Додайте відповідні імпорти.
+  Для старих записів маршрут заповнить порожні прев'ю при першому перегляді.
+• Якщо два користувачі одночасно відкрили старий елемент без прев'ю, UPDATE
+  з умовою thumbnail IS NULL не перезапише вже наявне прев'ю. Можуть бути
+  подвійні витрати на перше генерування. За великого навантаження краще
+  провести одноразове пакетне заповнення і більше не генерувати в GET.
+• Велике прев'ю з деталей читає original один раз після вибору картки.
+• Якщо міграція ще не виконана, не додавайте api.thumbnail до клієнта.
+  Існуючий api.asset забезпечить працездатність базового варіанту.
+
+10. КОНТРОЛЬНІ СЦЕНАРІЇ
+
+[ ] При натисканні іконка активна, інші інструменти не запускаються.
+[ ] Escape до кліку по полотну — звичайний режим.
+[ ] Клік по білому аркушу або поверх існуючого node відкриває саме каталог.
+[ ] Клік поза аркушем не відкриває каталог.
+[ ] Zoom 50%, 100%, 200%, pan і snap: вставка саме в точку, збережену до Dialog.
+[ ] Пошук з різним регістром, кілька сторінок, порожній результат, помилка API.
+[ ] Вибір одного елемента і швидка зміна на інший — старе прев'ю не підміняє нове.
+[ ] Скасування, Escape, закриття через X — nodes/anchors не змінилися.
+[ ] Повторний швидкий клік «Додати» не створює дубліката.
+[ ] PNG з прозорістю, JPEG, SVG — картка і велике прев'ю без обрізання.
+[ ] Дві вставки того ж каталожного елемента мають різні node/anchor IDs.
+[ ] Відкриття нового аркуша або втрата edit lock скасовують стару модалку.
+[ ] Збереження, відновлення, move, rotate, resize, anchor, connector, SVG/PDF.
+[ ] Reader не може вставити вузол, а користувач без доступу не читає asset.
+[ ] На мобільному/вузькому екрані список, кнопки й прев'ю доступні через прокрутку.
