@@ -1,0 +1,1044 @@
+-- АЛЬБОМ СХЕМ — БІБЛІОТЕКА ГРАФІЧНИХ ЕЛЕМЕНТІВ
+-- Oracle Database 21c | SQL-пакет v1.0 | UTF-8
+-- ============================================================
+--
+-- Мета: єдиний керований каталог COMPONENT/IMAGE, категорії, доступність
+-- за підрозділом і типом схеми, версійність, BLOB-файли та обране.
+-- React/Konva-компоненти залишаються у коді; БД зберігає renderer_key.
+-- Це міграція структури БД, не реалізація Express/Next.js.
+--
+-- ЯК ВИКОНУВАТИ
+-- -------------
+-- 1. Збережіть копію TXT з розширенням .sql. Запускайте через SQL*Plus,
+--    SQLcl або SQL Developer (Run Script/F5), у тестовій схемі власника.
+-- 2. Перевірте та змініть DEFINE у секції 0 відповідно до вашої БД.
+--    Назви зовнішніх таблиць/PK наведено як припущення, оскільки фактичний
+--    DDL існуючих таблиць не наданий. Усі зовнішні ID у прикладі NUMBER.
+--    Якщо у вас UUID/VARCHAR2/RAW, узгодьте типи FK і параметри процедур.
+-- 3. Перевірте FILE_ASSETS та DOC_OBJECT (див. секцію 0). Не запускайте
+--    міграцію активної БД без резервної копії, перевірки та вікна змін.
+-- 4. Виконайте секції 0–7 як один скрипт. Секція 8 містить необов'язкові
+--    приклади для ручного запуску з вашими реальними ID.
+-- 5. DDL в Oracle робить неявний COMMIT; ROLLBACK не скасує CREATE/ALTER.
+--    Міграція одноразова; при частковому виконанні перевірте USER_OBJECTS
+--    і продовжте з невиконаного блоку, а не запускайте все повторно.
+-- 6. Секцію seed можна повторювати: не перезаписує наявні назви,
+--    налаштування доступів або опубліковані версії.
+-- 7. За можливості власник таблиць і runtime API — різні Oracle-схеми.
+--    Не видавайте широкі права DML на версії/ресурси звичайним клієнтам.
+--    Авторизацію за користувачем, підрозділом і схемою виконує Express.
+--
+-- МОДЕЛЬ
+-- ------
+-- GRAPH_CATEGORY (1) --- (N) GRAPH_ELEMENT
+-- GRAPH_ELEMENT (1) --- (N) GRAPH_ELEMENT_SCOPE
+-- GRAPH_ELEMENT (1) --- (N) GRAPH_ELEMENT_VERSION
+-- GRAPH_ELEMENT_VERSION (1) --- (N) GRAPH_ELEMENT_ASSET
+-- FILE_ASSETS (1) --- (N) GRAPH_ELEMENT_ASSET
+-- GRAPH_ELEMENT (1) --- (N) GRAPH_USER_FAVORITE
+-- GRAPH_ELEMENT_VERSION (1) --- (N) DOC_OBJECT
+--
+-- GRAPH_ELEMENT: логічний елемент, код незмінний.
+-- GRAPH_ELEMENT_VERSION: незмінний після публікації опис рендера.
+-- GRAPH_ELEMENT_SCOPE: OR між рядками, AND між полями одного рядка.
+-- GRAPH_USER_FAVORITE: посилання на логічний елемент, а не версію.
+-- DOC_OBJECT: посилання на конкретну версію. Старий snapshot не змінюється.
+--
+-- Статуси елемента: DRAFT / ACTIVE / ARCHIVED.
+-- Статуси версії: DRAFT / PUBLISHED / RETIRED.
+-- PUBLISHED — лише одна поточна версія на елемент.
+-- RETIRED — історична версія, доступна для відтворення старих схем.
+-- ARCHIVED — заборона нового додавання; існуючі об'єкти не пошкоджуються.
+--
+-- У каталог потрапляє лише ACTIVE + PUBLISHED + відповідний SCOPE.
+-- Відсутність SCOPE означає заборону нового додавання (fail closed).
+-- Доступ до існуючих зображень перевіряється через право перегляду
+-- документа, а не лише через актуальну доступність у каталозі.
+--
+-- ==========================================================
+-- 0. НАЛАШТУВАННЯ ТА ПЕРЕВІРКА ІСНУЮЧОЇ БД
+-- ==========================================================
+-- Початок виконуваного скрипта. Весь TXT можна зберегти як .sql.
+
+SET DEFINE ON
+SET SERVEROUTPUT ON
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK
+
+DEFINE USER_TABLE = APP_USER
+DEFINE USER_PK = ID
+DEFINE DEPT_TABLE = DEPARTMENTS
+DEFINE DEPT_PK = ID
+DEFINE TYPE_TABLE = SCHEME_TYPES
+DEFINE TYPE_PK = ID
+DEFINE ASSET_TABLE = FILE_ASSETS
+DEFINE ASSET_PK = ID
+DEFINE DOC_TABLE = DOC_OBJECT
+
+-- Перевірка назв, типів та PK/UNIQUE існуючих таблиць.
+-- Налаштуйте DEFINE до виконання подальших команд.
+SELECT table_name, column_name, data_type, data_precision,
+       data_scale, nullable
+FROM user_tab_columns
+WHERE table_name IN (UPPER('&&USER_TABLE'), UPPER('&&DEPT_TABLE'),
+                     UPPER('&&TYPE_TABLE'), UPPER('&&ASSET_TABLE'),
+                     UPPER('&&DOC_TABLE'))
+ORDER BY table_name, column_id;
+
+DECLARE
+  l_count NUMBER;
+  PROCEDURE assert_numeric_key(p_tab VARCHAR2, p_col VARCHAR2) IS
+    l_count NUMBER;
+  BEGIN
+    SELECT COUNT(*) INTO l_count
+    FROM user_tab_columns
+    WHERE table_name = UPPER(p_tab) AND column_name = UPPER(p_col)
+      AND data_type = 'NUMBER';
+    IF l_count <> 1 THEN
+      raise_application_error(-20001, 'Missing NUMBER key: ' || p_tab || '.' || p_col);
+    END IF;
+    SELECT COUNT(*) INTO l_count
+    FROM user_constraints c
+    WHERE c.table_name = UPPER(p_tab)
+      AND c.constraint_type IN ('P','U') AND c.status = 'ENABLED'
+      AND 1 = (SELECT COUNT(*) FROM user_cons_columns cc
+               WHERE cc.constraint_name = c.constraint_name)
+      AND EXISTS (SELECT 1 FROM user_cons_columns cc
+                  WHERE cc.constraint_name = c.constraint_name
+                    AND cc.column_name = UPPER(p_col));
+    IF l_count = 0 THEN
+      raise_application_error(-20002, 'Missing single-column PK/UK: ' || p_tab || '.' || p_col);
+    END IF;
+  END;
+BEGIN
+  assert_numeric_key('&&USER_TABLE', '&&USER_PK');
+  assert_numeric_key('&&DEPT_TABLE', '&&DEPT_PK');
+  assert_numeric_key('&&TYPE_TABLE', '&&TYPE_PK');
+  assert_numeric_key('&&ASSET_TABLE', '&&ASSET_PK');
+  SELECT COUNT(*) INTO l_count FROM user_tables
+  WHERE table_name = UPPER('&&DOC_TABLE');
+  IF l_count <> 1 THEN
+    raise_application_error(-20003, 'Missing DOC_OBJECT table');
+  END IF;
+  SELECT COUNT(*) INTO l_count FROM user_tab_columns
+  WHERE table_name = UPPER('&&DOC_TABLE')
+    AND column_name = 'GRAPH_ELEMENT_VERSION_ID';
+  IF l_count <> 0 THEN
+    raise_application_error(-20004, 'DOC_OBJECT already has GRAPH_ELEMENT_VERSION_ID; review migration');
+  END IF;
+END;
+/
+
+-- FILE_ASSETS: не створюємо вдруге й не змінюємо наявні BLOB.
+-- Файли бібліотеки мають бути незалежними від doc_version_id.
+-- Якщо FILE_ASSETS.DOC_VERSION_ID обов'язковий, спочатку адаптуйте
+-- модель: дозвольте NULL для незалежних файлів, перенесіть зв'язок
+-- документа у DOC_ASSETS_REF, перевірте FK ON DELETE CASCADE і job
+-- очищення. Не змінюйте nullable/cascade механічно без аудиту даних.
+-- Якщо FILE_ASSETS не може бути спільною таблицею, створіть окрему
+-- нейтральну asset-таблицю і змініть ASSET_TABLE/ASSET_PK.
+-- Для dedup рекомендується hash SHA-256, але назва файлу/доступ —
+-- властивості посилання; hash не є підтвердженням права доступу.
+-- Видалення BLOB дозволено лише без GRAPH_ELEMENT_ASSET, DOC_ASSETS_REF
+-- та інших актуальних/історичних посилань. FK нижче без CASCADE.
+
+-- ==========================================================
+-- 1. DDL: КАТЕГОРІЇ ТА КАТАЛОГ
+-- ==========================================================
+
+CREATE TABLE graph_category (
+  id          NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+  parent_id   NUMBER,
+  code        VARCHAR2(100 CHAR) NOT NULL,
+  name        VARCHAR2(250 CHAR) NOT NULL,
+  description VARCHAR2(1000 CHAR),
+  sort_order  NUMBER(10) DEFAULT 100 NOT NULL,
+  is_active   NUMBER(1) DEFAULT 1 NOT NULL,
+  created_at  TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT graph_category_pk PRIMARY KEY (id),
+  CONSTRAINT graph_category_code_uk UNIQUE (code),
+  CONSTRAINT graph_category_parent_fk FOREIGN KEY (parent_id)
+    REFERENCES graph_category(id),
+  CONSTRAINT graph_category_code_ck CHECK (REGEXP_LIKE(code,'^[A-Z0-9_]+$')),
+  CONSTRAINT graph_category_active_ck CHECK (is_active IN (0,1)),
+  CONSTRAINT graph_category_parent_ck CHECK (parent_id IS NULL OR parent_id <> id),
+  CONSTRAINT graph_category_sort_ck CHECK (sort_order >= 0)
+);
+
+CREATE INDEX graph_category_parent_ix ON graph_category(parent_id, sort_order);
+
+-- CHECK забороняє самопосилання, але не довгі цикли A->B->A.
+-- API адміністратора повинен перевіряти цикл через CONNECT BY NOCYCLE
+-- у транзакції; серіалізуйте зміну ієрархії (наприклад, блокуванням
+-- таблиці категорій у режимі SHARE ROW EXCLUSIVE перед перевіркою).
+-- is_active впливає на UI групування, але не є правилом доступу.
+
+CREATE TABLE graph_element (
+  id                  NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+  code                VARCHAR2(100 CHAR) NOT NULL,
+  name                VARCHAR2(250 CHAR) NOT NULL,
+  designation         VARCHAR2(100 CHAR),
+  category_id         NUMBER NOT NULL,
+  render_type         VARCHAR2(20 CHAR) NOT NULL,
+  object_type         VARCHAR2(30 CHAR) DEFAULT 'NODE' NOT NULL,
+  owner_department_id NUMBER,
+  description         VARCHAR2(2000 CHAR),
+  search_keywords     VARCHAR2(1000 CHAR),
+  status              VARCHAR2(20 CHAR) DEFAULT 'DRAFT' NOT NULL,
+  sort_order          NUMBER(10) DEFAULT 100 NOT NULL,
+  created_by          NUMBER,
+  created_at          TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  updated_by          NUMBER,
+  updated_at          TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT graph_element_pk PRIMARY KEY (id),
+  CONSTRAINT graph_element_code_uk UNIQUE (code),
+  CONSTRAINT graph_element_code_ck CHECK (REGEXP_LIKE(code,'^[A-Z0-9_]+$')),
+  CONSTRAINT graph_element_render_ck CHECK (render_type IN ('COMPONENT','IMAGE')),
+  CONSTRAINT graph_element_obj_ck CHECK (object_type IN ('NODE','EDGE','ANNOTATION','ZVT','OTHER')),
+  CONSTRAINT graph_element_status_ck CHECK (status IN ('DRAFT','ACTIVE','ARCHIVED')),
+  CONSTRAINT graph_element_sort_ck CHECK (sort_order >= 0),
+  CONSTRAINT graph_element_cat_fk FOREIGN KEY (category_id)
+    REFERENCES graph_category(id),
+  CONSTRAINT graph_element_dept_fk FOREIGN KEY (owner_department_id)
+    REFERENCES &&DEPT_TABLE(&&DEPT_PK),
+  CONSTRAINT graph_element_created_fk FOREIGN KEY (created_by)
+    REFERENCES &&USER_TABLE(&&USER_PK),
+  CONSTRAINT graph_element_updated_fk FOREIGN KEY (updated_by)
+    REFERENCES &&USER_TABLE(&&USER_PK)
+);
+
+CREATE INDEX graph_element_cat_ix ON graph_element(category_id, status, sort_order);
+CREATE INDEX graph_element_dept_ix ON graph_element(owner_department_id);
+CREATE INDEX graph_element_created_ix ON graph_element(created_by);
+CREATE INDEX graph_element_updated_ix ON graph_element(updated_by);
+CREATE INDEX graph_element_status_ix ON graph_element(status, render_type);
+
+-- Код і базовий тип елемента незмінні. Інший тип — окремий елемент.
+CREATE OR REPLACE TRIGGER graph_element_bu
+BEFORE UPDATE ON graph_element FOR EACH ROW
+BEGIN
+  IF :NEW.code <> :OLD.code OR :NEW.render_type <> :OLD.render_type
+     OR :NEW.object_type <> :OLD.object_type THEN
+    raise_application_error(-20010, 'Element code/render/object type is immutable');
+  END IF;
+  :NEW.updated_at := SYSTIMESTAMP;
+END;
+/
+
+-- ==========================================================
+-- 2. DDL: ДОСТУПНІСТЬ
+-- ==========================================================
+
+CREATE TABLE graph_element_scope (
+  id             NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+  element_id     NUMBER NOT NULL,
+  department_id  NUMBER,
+  scheme_type_id NUMBER,
+  created_by     NUMBER,
+  created_at     TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT graph_element_scope_pk PRIMARY KEY (id),
+  CONSTRAINT graph_scope_element_fk FOREIGN KEY (element_id)
+    REFERENCES graph_element(id),
+  CONSTRAINT graph_scope_dept_fk FOREIGN KEY (department_id)
+    REFERENCES &&DEPT_TABLE(&&DEPT_PK),
+  CONSTRAINT graph_scope_type_fk FOREIGN KEY (scheme_type_id)
+    REFERENCES &&TYPE_TABLE(&&TYPE_PK),
+  CONSTRAINT graph_scope_user_fk FOREIGN KEY (created_by)
+    REFERENCES &&USER_TABLE(&&USER_PK)
+);
+
+-- Функціональний UNIQUE без sentinel-колізій навіть для негативних ID.
+-- Прапор NULL відрізняє NULL від справжнього значення 0.
+CREATE UNIQUE INDEX graph_scope_pair_uk ON graph_element_scope (
+  element_id,
+  CASE WHEN department_id IS NULL THEN 1 ELSE 0 END,
+  NVL(department_id,0),
+  CASE WHEN scheme_type_id IS NULL THEN 1 ELSE 0 END,
+  NVL(scheme_type_id,0)
+);
+CREATE INDEX graph_scope_element_ix ON graph_element_scope(element_id);
+CREATE INDEX graph_scope_dept_ix ON graph_element_scope(department_id, scheme_type_id);
+CREATE INDEX graph_scope_type_ix ON graph_element_scope(scheme_type_id);
+CREATE INDEX graph_scope_user_ix ON graph_element_scope(created_by);
+
+-- NULL,NULL: усі авторизовані підрозділи та типи.
+-- dept,NULL: конкретний підрозділ, будь-який тип.
+-- NULL,type: будь-який авторизований підрозділ, конкретний тип.
+-- dept,type: конкретна пара.
+-- Відсутність рядків: не доступний для нового використання.
+-- owner_department_id не надає доступ автоматично.
+
+-- ==========================================================
+-- 3. DDL: ВЕРСІЇ
+-- ==========================================================
+
+CREATE TABLE graph_element_version (
+  id                 NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+  element_id         NUMBER NOT NULL,
+  version_number     NUMBER(10) NOT NULL,
+  renderer_key       VARCHAR2(100 CHAR),
+  default_width      NUMBER(12,4) NOT NULL,
+  default_height     NUMBER(12,4) NOT NULL,
+  anchors_json       CLOB DEFAULT '[]' NOT NULL,
+  default_props_json CLOB DEFAULT '{}' NOT NULL,
+  status             VARCHAR2(20 CHAR) DEFAULT 'DRAFT' NOT NULL,
+  change_note        VARCHAR2(1000 CHAR),
+  created_by         NUMBER,
+  created_at         TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  published_by       NUMBER,
+  published_at       TIMESTAMP WITH TIME ZONE,
+  CONSTRAINT graph_version_pk PRIMARY KEY (id),
+  CONSTRAINT graph_version_num_uk UNIQUE (element_id, version_number),
+  CONSTRAINT graph_version_element_fk FOREIGN KEY (element_id)
+    REFERENCES graph_element(id),
+  CONSTRAINT graph_version_creator_fk FOREIGN KEY (created_by)
+    REFERENCES &&USER_TABLE(&&USER_PK),
+  CONSTRAINT graph_version_publisher_fk FOREIGN KEY (published_by)
+    REFERENCES &&USER_TABLE(&&USER_PK),
+  CONSTRAINT graph_version_num_ck CHECK (version_number > 0),
+  CONSTRAINT graph_version_size_ck CHECK (default_width > 0 AND default_height > 0),
+  CONSTRAINT graph_version_status_ck CHECK (status IN ('DRAFT','PUBLISHED','RETIRED')),
+  CONSTRAINT graph_version_anchor_ck CHECK (anchors_json IS JSON STRICT),
+  CONSTRAINT graph_version_props_ck CHECK (default_props_json IS JSON STRICT),
+  CONSTRAINT graph_version_pubdate_ck CHECK (
+    (status = 'DRAFT' AND published_at IS NULL AND published_by IS NULL)
+    OR (status IN ('PUBLISHED','RETIRED') AND published_at IS NOT NULL)
+  )
+);
+
+-- У Oracle індекс не містить рядків, усі ключі яких NULL.
+-- Це забезпечує не більше однієї PUBLISHED-версії на один element_id.
+CREATE UNIQUE INDEX graph_version_current_uk ON graph_element_version (
+  CASE WHEN status = 'PUBLISHED' THEN element_id ELSE NULL END
+);
+CREATE INDEX graph_version_status_ix ON graph_element_version(element_id, status);
+CREATE INDEX graph_version_creator_ix ON graph_element_version(created_by);
+CREATE INDEX graph_version_pub_ix ON graph_element_version(published_by);
+
+-- ==========================================================
+-- 4. DDL: ФАЙЛИ ТА ОБРАНЕ
+-- ==========================================================
+
+CREATE TABLE graph_element_asset (
+  id                 NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+  element_version_id NUMBER NOT NULL,
+  asset_id           NUMBER NOT NULL,
+  asset_role         VARCHAR2(30 CHAR) NOT NULL,
+  created_at         TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT graph_asset_pk PRIMARY KEY (id),
+  CONSTRAINT graph_asset_role_uk UNIQUE (element_version_id, asset_role),
+  CONSTRAINT graph_asset_version_fk FOREIGN KEY (element_version_id)
+    REFERENCES graph_element_version(id),
+  CONSTRAINT graph_asset_file_fk FOREIGN KEY (asset_id)
+    REFERENCES &&ASSET_TABLE(&&ASSET_PK),
+  CONSTRAINT graph_asset_role_ck CHECK (asset_role IN ('ORIGINAL','RENDER','THUMBNAIL'))
+);
+
+CREATE INDEX graph_asset_file_ix ON graph_element_asset(asset_id);
+
+-- Один RENDER на одну версію. PDF/VSDX: конкретна сторінка/фігура
+-- перетворюється на SVG/PNG; ORIGINAL може лишатися джерелом.
+-- Один і той самий asset_id може бути в різних версіях чи ролях.
+-- Рендер-файл і його байти повинні бути НЕЗМІННИМИ після публікації.
+-- Заміна файлу = INSERT нового FILE_ASSETS або reuse того ж hash,
+-- не UPDATE існуючого BLOB. Це правило має забезпечити asset service.
+-- SVG санітизується, PDF/VSDX конвертуються в контрольованому процесі;
+-- MIME, розмір, сигнатура файлу перевіряються до публікації.
+
+CREATE TABLE graph_user_favorite (
+  user_id    NUMBER NOT NULL,
+  element_id NUMBER NOT NULL,
+  sort_order NUMBER(10) DEFAULT 100 NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+  CONSTRAINT graph_favorite_pk PRIMARY KEY (user_id, element_id),
+  CONSTRAINT graph_favorite_user_fk FOREIGN KEY (user_id)
+    REFERENCES &&USER_TABLE(&&USER_PK),
+  CONSTRAINT graph_favorite_element_fk FOREIGN KEY (element_id)
+    REFERENCES graph_element(id),
+  CONSTRAINT graph_favorite_sort_ck CHECK (sort_order >= 0)
+);
+
+CREATE INDEX graph_favorite_element_ix ON graph_user_favorite(element_id);
+CREATE INDEX graph_favorite_order_ix ON graph_user_favorite(user_id, sort_order, element_id);
+
+-- ==========================================================
+-- 5. DDL: ІНТЕГРАЦІЯ З DOC_OBJECT
+-- ==========================================================
+
+ALTER TABLE &&DOC_TABLE ADD (graph_element_version_id NUMBER);
+ALTER TABLE &&DOC_TABLE ADD CONSTRAINT doc_obj_graph_version_fk
+  FOREIGN KEY (graph_element_version_id)
+  REFERENCES graph_element_version(id);
+CREATE INDEX doc_obj_graph_version_ix
+  ON &&DOC_TABLE(graph_element_version_id);
+
+-- NULL дозволений для старих nodes/edges, ZVT, notes тощо.
+-- У нових бібліотечних об'єктів API заповнює FK при збереженні snapshot.
+-- У snapshot також зберігайте libraryElementCode + libraryElementVersion
+-- для міжсередовищного імпорту; числові ID в іншій БД можуть відрізнятись.
+-- API перевіряє відповідність ID/коду/версії; не довіряє числам з JSON.
+-- FK сам по собі не забороняє DRAFT-версію, API має відхиляти її.
+-- Для нових об’єктів перевіряйте ACTIVE/PUBLISHED/SCOPE у транзакції;
+-- для збережених об’єктів дозволяйте їх незмінне історичне посилання.
+-- Відсутня версія при імпорті: явна помилка, а не підміна актуальною.
+-- Для всіх DRAFT/STABLE/HISTORY snapshot, які ще не індексуються у
+-- DOC_OBJECT, забезпечте окремий реєстр використаних версій або
+-- не допускайте фізичного видалення опублікованих графічних версій.
+-- Нижче тригер забороняє їх видалення незалежно від DOC_OBJECT.
+
+-- ==========================================================
+-- 6. ЗАХИСТ ВЕРСІЙ І ПАКЕТ PL/SQL
+-- ==========================================================
+
+CREATE OR REPLACE TRIGGER graph_version_guard
+BEFORE INSERT OR UPDATE OR DELETE ON graph_element_version
+FOR EACH ROW
+BEGIN
+  IF INSERTING THEN
+    IF :NEW.status <> 'DRAFT' THEN
+      raise_application_error(-20020,'New version must be DRAFT');
+    END IF;
+  ELSIF DELETING THEN
+    IF :OLD.status <> 'DRAFT' THEN
+      raise_application_error(-20021,'Published/retired versions cannot be deleted');
+    END IF;
+  ELSE
+    IF :NEW.id <> :OLD.id OR :NEW.element_id <> :OLD.element_id
+       OR :NEW.version_number <> :OLD.version_number THEN
+      raise_application_error(-20022,'Version identity is immutable');
+    END IF;
+    IF :OLD.status IN ('PUBLISHED','RETIRED') THEN
+      IF UPDATING('RENDERER_KEY') OR UPDATING('DEFAULT_WIDTH')
+         OR UPDATING('DEFAULT_HEIGHT') OR UPDATING('ANCHORS_JSON')
+         OR UPDATING('DEFAULT_PROPS_JSON') OR UPDATING('CHANGE_NOTE')
+         OR UPDATING('CREATED_BY') OR UPDATING('CREATED_AT')
+         OR UPDATING('PUBLISHED_BY') OR UPDATING('PUBLISHED_AT') THEN
+        raise_application_error(-20023,'Published version payload is immutable');
+      END IF;
+      IF NOT (:NEW.status = :OLD.status OR
+          (:OLD.status = 'PUBLISHED' AND :NEW.status = 'RETIRED')) THEN
+        raise_application_error(-20024,'Invalid published version transition');
+      END IF;
+    ELSIF :NEW.status NOT IN ('DRAFT','PUBLISHED') THEN
+      raise_application_error(-20025,'Invalid draft version transition');
+    END IF;
+  END IF;
+END;
+/
+
+CREATE OR REPLACE TRIGGER graph_asset_guard
+BEFORE INSERT OR UPDATE OR DELETE ON graph_element_asset
+FOR EACH ROW
+DECLARE
+  l_version_id NUMBER;
+  l_status VARCHAR2(20);
+BEGIN
+  IF UPDATING THEN
+    IF :NEW.element_version_id <> :OLD.element_version_id
+       OR :NEW.id <> :OLD.id THEN
+      raise_application_error(-20026,'Asset link identity is immutable');
+    END IF;
+  END IF;
+  IF DELETING THEN
+    l_version_id := :OLD.element_version_id;
+  ELSE
+    l_version_id := :NEW.element_version_id;
+  END IF;
+  -- Серіалізація із публікацією тієї ж версії.
+  SELECT status INTO l_status FROM graph_element_version
+  WHERE id = l_version_id FOR UPDATE;
+  IF l_status <> 'DRAFT' THEN
+    raise_application_error(-20027,'Assets may only be changed in a draft');
+  END IF;
+END;
+/
+
+-- Пакет не виконує COMMIT: транзакцією керує DBManager API.
+-- Авторизація: p_actor_id отримується з перевіреного токена на API,
+-- не з body. Пакет не замінює систему ролей.
+CREATE OR REPLACE PACKAGE graph_library_pkg AUTHID DEFINER AS
+  PROCEDURE create_draft(
+    p_element_id IN NUMBER,
+    p_renderer_key IN VARCHAR2,
+    p_width IN NUMBER, p_height IN NUMBER,
+    p_anchors_json IN CLOB, p_props_json IN CLOB,
+    p_actor_id IN NUMBER,
+    p_version_id OUT NUMBER,
+    p_change_note IN VARCHAR2 DEFAULT NULL
+  );
+  PROCEDURE publish_version(p_version_id IN NUMBER, p_actor_id IN NUMBER);
+  PROCEDURE archive_element(p_element_id IN NUMBER, p_actor_id IN NUMBER);
+END graph_library_pkg;
+/
+
+CREATE OR REPLACE PACKAGE BODY graph_library_pkg AS
+  PROCEDURE create_draft(
+    p_element_id IN NUMBER,
+    p_renderer_key IN VARCHAR2,
+    p_width IN NUMBER, p_height IN NUMBER,
+    p_anchors_json IN CLOB, p_props_json IN CLOB,
+    p_actor_id IN NUMBER,
+    p_version_id OUT NUMBER,
+    p_change_note IN VARCHAR2
+  ) IS
+    l_status graph_element.status%TYPE;
+    l_render graph_element.render_type%TYPE;
+    l_number NUMBER;
+  BEGIN
+    SELECT status, render_type INTO l_status, l_render FROM graph_element
+    WHERE id = p_element_id FOR UPDATE;
+    IF l_status = 'ARCHIVED' THEN
+      raise_application_error(-20030,'Archived element');
+    END IF;
+    IF l_render = 'COMPONENT' AND TRIM(p_renderer_key) IS NULL THEN
+      raise_application_error(-20031,'COMPONENT requires renderer_key');
+    END IF;
+    IF l_render = 'IMAGE' AND p_renderer_key IS NOT NULL THEN
+      raise_application_error(-20032,'IMAGE uses universal ImageNode, omit renderer_key');
+    END IF;
+    SELECT NVL(MAX(version_number),0)+1 INTO l_number
+    FROM graph_element_version WHERE element_id = p_element_id;
+    INSERT INTO graph_element_version(
+      element_id,version_number,renderer_key,default_width,default_height,
+      anchors_json,default_props_json,created_by,change_note
+    ) VALUES (
+      p_element_id,l_number,p_renderer_key,p_width,p_height,
+      p_anchors_json,p_props_json,p_actor_id,p_change_note
+    ) RETURNING id INTO p_version_id;
+  END create_draft;
+
+  PROCEDURE publish_version(p_version_id IN NUMBER, p_actor_id IN NUMBER) IS
+    l_element_id NUMBER;
+    l_element_status graph_element.status%TYPE;
+    l_render graph_element.render_type%TYPE;
+    l_version_status graph_element_version.status%TYPE;
+    l_key graph_element_version.renderer_key%TYPE;
+    l_anchors CLOB;
+    l_props CLOB;
+    l_arr JSON_ARRAY_T;
+    l_obj JSON_OBJECT_T;
+    l_count NUMBER;
+    l_latest NUMBER;
+    l_version_number NUMBER;
+  BEGIN
+    SAVEPOINT graph_publish_sp;
+    SELECT element_id INTO l_element_id FROM graph_element_version
+    WHERE id = p_version_id;
+
+    -- Спільний порядок блокувань: element -> version.
+    SELECT status, render_type INTO l_element_status,l_render
+    FROM graph_element WHERE id = l_element_id FOR UPDATE;
+
+    SELECT status, renderer_key, anchors_json, default_props_json, version_number
+    INTO l_version_status,l_key,l_anchors,l_props,l_version_number
+    FROM graph_element_version WHERE id = p_version_id FOR UPDATE;
+
+    IF l_element_status = 'ARCHIVED' OR l_version_status <> 'DRAFT' THEN
+      raise_application_error(-20033,'Only drafts of non-archived elements can be published');
+    END IF;
+
+    SELECT NVL(MAX(version_number),0) INTO l_latest FROM graph_element_version
+    WHERE element_id = l_element_id AND status IN ('PUBLISHED','RETIRED');
+    IF l_version_number <= l_latest THEN
+      raise_application_error(-20034,'Cannot publish an older draft; create a new version');
+    END IF;
+
+    -- IS JSON в DDL лише перевіряє JSON-синтаксис.
+    -- Тут додатково перевіряємо верхньорівневу форму (array/object).
+    l_arr := JSON_ARRAY_T.parse(l_anchors);
+    l_obj := JSON_OBJECT_T.parse(l_props);
+
+    SELECT COUNT(*) INTO l_count FROM graph_element_scope
+    WHERE element_id = l_element_id;
+    IF l_count = 0 THEN
+      raise_application_error(-20035,'Define at least one availability scope first');
+    END IF;
+
+    IF l_render = 'COMPONENT' THEN
+      IF TRIM(l_key) IS NULL THEN
+        raise_application_error(-20036,'Missing renderer_key');
+      END IF;
+    ELSE
+      IF l_key IS NOT NULL THEN
+        raise_application_error(-20037,'IMAGE must use universal renderer');
+      END IF;
+      SELECT COUNT(*) INTO l_count FROM graph_element_asset
+      WHERE element_version_id = p_version_id AND asset_role = 'RENDER';
+      IF l_count <> 1 THEN
+        raise_application_error(-20038,'IMAGE requires exactly one RENDER asset');
+      END IF;
+    END IF;
+
+    UPDATE graph_element_version SET status = 'RETIRED'
+    WHERE element_id = l_element_id AND status = 'PUBLISHED';
+
+    UPDATE graph_element_version
+    SET status = 'PUBLISHED', published_by = p_actor_id,
+        published_at = SYSTIMESTAMP
+    WHERE id = p_version_id;
+
+    UPDATE graph_element SET status = 'ACTIVE', updated_by = p_actor_id
+    WHERE id = l_element_id;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK TO graph_publish_sp;
+      RAISE;
+  END publish_version;
+
+  PROCEDURE archive_element(p_element_id IN NUMBER, p_actor_id IN NUMBER) IS
+  BEGIN
+    UPDATE graph_element SET status = 'ARCHIVED', updated_by = p_actor_id
+    WHERE id = p_element_id;
+    IF SQL%ROWCOUNT = 0 THEN
+      raise_application_error(-20039,'Element not found');
+    END IF;
+    -- Не видаляємо обране, версії, ресурси й DOC_OBJECT.
+    -- Поточна версія може залишатися PUBLISHED, але каталог
+    -- приховує весь ARCHIVED element. Відновлення — окрема адмін-операція.
+  END archive_element;
+END graph_library_pkg;
+/
+
+-- Перевірте, що всі тригери та пакет компілюються.
+SELECT name, type, line, position, text
+FROM user_errors
+WHERE name IN ('GRAPH_ELEMENT_BU','GRAPH_VERSION_GUARD',
+               'GRAPH_ASSET_GUARD','GRAPH_LIBRARY_PKG')
+ORDER BY name, type, sequence;
+
+DECLARE
+  l_count NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO l_count FROM user_errors
+  WHERE name IN ('GRAPH_ELEMENT_BU','GRAPH_VERSION_GUARD',
+                 'GRAPH_ASSET_GUARD','GRAPH_LIBRARY_PKG')
+    AND attribute = 'ERROR';
+  IF l_count > 0 THEN
+    raise_application_error(-20040,'Compilation errors; inspect USER_ERRORS');
+  END IF;
+END;
+/
+
+-- Важливо: DDL/тригери захищають більшість структурних інваріантів.
+-- Публікацію виконуйте тільки через GRAPH_LIBRARY_PKG.
+-- Якщо API працює напряму під власником, він технічно може обійти
+-- пакет прямим UPDATE статусу або LOB locator. Для суворої ізоляції
+-- використовуйте окремого runtime user; не GRANT UPDATE/DELETE
+-- на version, asset, element. Додаткові адміністративні процедури
+-- для редагування draft та scope реалізуйте на наступному етапі.
+-- JSON структуру кожного anchor (id, x/y, side, унікальність), існування
+-- renderer_key у розгорнутому реєстрі та MIME реальних файлів перевіряє API.
+-- Будь-які зміни scope для конкретного element серіалізуйте з публікацією
+-- через SELECT graph_element ... FOR UPDATE (одна транзакція).
+
+-- ==========================================================
+-- 7. SEED: ПОЧАТКОВА БІБЛІОТЕКА
+-- ==========================================================
+-- Демонстраційні renderer_key узгодьте з наявним graphicRegistry
+-- ПЕРЕД запуском. Seed не оновлює дані, які вже налаштував адміністратор.
+-- У прикладі компоненти є загальними (NULL,NULL); на production
+-- обмежте scope за реальними типами схем (приклади секції 8).
+-- Аудит NULL означає системне початкове завантаження.
+
+DECLARE
+  l_equip NUMBER;
+  l_valves NUMBER;
+  l_pumps NUMBER;
+  l_tanks NUMBER;
+  l_build NUMBER;
+  l_doors NUMBER;
+  l_images NUMBER;
+  -- Координати анкорів нормалізовані від 0 до 1 у локальній системі
+  -- координат (приклад; узгодьте з поточним AnchorLayer).
+  l_lr CLOB := '[{"id":"left","x":0,"y":0.5},{"id":"right","x":1,"y":0.5}]';
+  l_tb CLOB := '[{"id":"top","x":0.5,"y":0},{"id":"bottom","x":0.5,"y":1}]';
+  FUNCTION ensure_category(p_code VARCHAR2,p_name VARCHAR2,
+                           p_parent NUMBER,p_sort NUMBER) RETURN NUMBER IS
+    l_id NUMBER;
+  BEGIN
+    BEGIN
+      SELECT id INTO l_id FROM graph_category WHERE code=p_code;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+      INSERT INTO graph_category(code,name,parent_id,sort_order)
+      VALUES(p_code,p_name,p_parent,p_sort) RETURNING id INTO l_id;
+    END;
+    RETURN l_id;
+  END;
+
+  PROCEDURE seed_component(
+    p_code VARCHAR2,p_name VARCHAR2,p_category NUMBER,p_key VARCHAR2,
+    p_width NUMBER,p_height NUMBER,p_anchors CLOB,p_props CLOB
+  ) IS
+    l_id NUMBER;
+    l_version_id NUMBER;
+  BEGIN
+    BEGIN
+      SELECT id INTO l_id FROM graph_element WHERE code=p_code;
+      -- Існуючий запис не змінюємо, навіть якщо він ARCHIVED або DRAFT.
+      RETURN;
+    EXCEPTION WHEN NO_DATA_FOUND THEN NULL;
+    END;
+    INSERT INTO graph_element(code,name,category_id,render_type,object_type)
+    VALUES(p_code,p_name,p_category,'COMPONENT','NODE')
+    RETURNING id INTO l_id;
+
+    INSERT INTO graph_element_scope(element_id,department_id,scheme_type_id)
+    VALUES(l_id,NULL,NULL);
+
+    graph_library_pkg.create_draft(l_id,p_key,p_width,p_height,
+        p_anchors,p_props,NULL,l_version_id,'Initial registry import');
+    graph_library_pkg.publish_version(l_version_id,NULL);
+  END;
+
+
+BEGIN
+  l_equip := ensure_category('EQUIPMENT','Технологічне обладнання',NULL,10);
+  l_valves := ensure_category('VALVES','Запірна арматура',l_equip,10);
+  l_pumps := ensure_category('PUMPS','Насосне обладнання',l_equip,20);
+  l_tanks := ensure_category('TANKS','Резервуари',l_equip,30);
+  l_build := ensure_category('BUILDINGS','Будівлі та приміщення',NULL,20);
+  l_doors := ensure_category('DOORS_WINDOWS','Двері та вікна',l_build,10);
+  l_images := ensure_category('CUSTOM_IMAGES','Графічні зображення',NULL,30);
+
+  seed_component('GATE_VALVE','Засувка',l_valves,'gate_valve_v1',60,36,
+                 l_lr,'{"strokeWidth":2}');
+  seed_component('PUMP','Насос',l_pumps,'pump_v1',60,60,
+                 l_lr,'{"strokeWidth":2}');
+  seed_component('CHECK_VALVE','Зворотний клапан',l_valves,'check_valve_v1',60,36,
+                 l_lr,'{"strokeWidth":2}');
+  seed_component('TANK','Резервуар',l_tanks,'tank_v1',80,120,
+                 l_tb,'{"strokeWidth":2}');
+  seed_component('BUILDING_DOOR','Двері',l_doors,'door_v1',80,80,
+                 '[]','{"strokeWidth":2}');
+
+  COMMIT;
+  DBMS_OUTPUT.PUT_LINE('GRAPH library seed completed.');
+EXCEPTION WHEN OTHERS THEN
+  ROLLBACK;
+  RAISE;
+END;
+/
+
+-- Перегляд актуальних записів без BLOB.
+CREATE OR REPLACE VIEW graph_catalog_v AS
+SELECT e.id AS element_id, e.code, e.name, e.designation,
+       e.category_id, e.render_type, e.object_type, e.owner_department_id,
+       e.description, e.search_keywords, e.sort_order,
+       v.id AS version_id, v.version_number, v.renderer_key,
+       v.default_width, v.default_height,
+       r.asset_id AS render_asset_id,
+       t.asset_id AS thumbnail_asset_id
+FROM graph_element e
+JOIN graph_element_version v ON v.element_id=e.id AND v.status='PUBLISHED'
+LEFT JOIN graph_element_asset r ON r.element_version_id=v.id AND r.asset_role='RENDER'
+LEFT JOIN graph_element_asset t ON t.element_version_id=v.id AND t.asset_role='THUMBNAIL'
+WHERE e.status='ACTIVE';
+
+-- Це НЕ security view. Вона не фільтрує користувача, тип схеми і scope.
+-- Не надавайте її безпосередньо незахищеному зовнішньому клієнту.
+SELECT element_id,code,name,version_id,renderer_key
+FROM graph_catalog_v ORDER BY sort_order,name;
+
+SELECT object_name,object_type,status
+FROM user_objects WHERE object_name LIKE 'GRAPH\_%' ESCAPE '\'
+ORDER BY object_type,object_name;
+
+-- ==========================================================
+-- 8. ПРИКЛАДИ ДЛЯ API / РУЧНИХ ТЕСТІВ (НЕ запускати автоматично)
+-- ==========================================================
+-- Нижче SQL-команди у коментарях, щоб основний .sql не вимагав
+-- невідомих ID. Копіюйте потрібний блок, вилучивши /* та */.
+-- :bind — параметри Oracle, не вставляйте user input у текст SQL.
+
+/*
+-- 8.1 Каталог для конкретної схеми з обраним користувача.
+-- department_id / scheme_type_id беруться з документа, перевіреного
+-- API. Не використовуйте довільний department_id з query/body.
+-- Для обмежених елементів additionally API перевіряє, що користувач
+-- має саме редакторський доступ відповідного підрозділу/типу.
+-- Якщо користувач може редагувати чужий підрозділ, застосуйте окреме
+-- правило membership (за реальною таблицею ролей) для restricted scope.
+SELECT c.*,
+       CASE WHEN f.element_id IS NULL THEN 0 ELSE 1 END AS is_favorite,
+       f.sort_order AS favorite_order
+FROM graph_catalog_v c
+LEFT JOIN graph_user_favorite f
+  ON f.element_id=c.element_id AND f.user_id=:user_id
+WHERE EXISTS (
+  SELECT 1 FROM graph_element_scope s
+  WHERE s.element_id=c.element_id
+    AND (s.department_id IS NULL OR s.department_id=:department_id)
+    AND (s.scheme_type_id IS NULL OR s.scheme_type_id=:scheme_type_id)
+)
+AND (:category_id IS NULL OR c.category_id=:category_id)
+AND (:render_type IS NULL OR c.render_type=:render_type)
+AND (:search IS NULL
+     OR INSTR(LOWER(c.name),LOWER(:search))>0
+     OR INSTR(LOWER(c.code),LOWER(:search))>0
+     OR INSTR(LOWER(c.designation),LOWER(:search))>0
+     OR INSTR(LOWER(c.search_keywords),LOWER(:search))>0)
+ORDER BY c.sort_order,c.name,c.element_id
+OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY;
+
+-- Для обраного: додати AND f.element_id IS NOT NULL перед ORDER BY,
+-- а сортування замінити на f.sort_order,c.name,c.element_id.
+-- INSTR не використовує звичайний B-tree для substring пошуку;
+-- Oracle Text знадобиться лише при істотному зростанні каталогу.
+*/
+
+/*
+-- 8.2 Додавання у обране. Перевірка доступності здійснюється у запиті
+-- плюс авторизація редактора на API. Повторний PUT ідемпотентний.
+-- У Node.js при конкурентному INSERT обробіть ORA-00001 як успіх
+-- лише після перевірки існування саме user_id + element_id.
+MERGE INTO graph_user_favorite f
+USING (
+  SELECT :user_id AS user_id,c.element_id
+  FROM graph_catalog_v c
+  WHERE c.element_id=:element_id
+    AND EXISTS (
+      SELECT 1 FROM graph_element_scope s
+      WHERE s.element_id=c.element_id
+        AND (s.department_id IS NULL OR s.department_id=:department_id)
+        AND (s.scheme_type_id IS NULL OR s.scheme_type_id=:scheme_type_id)
+    )
+) src
+ON (f.user_id=src.user_id AND f.element_id=src.element_id)
+WHEN NOT MATCHED THEN INSERT(user_id,element_id,sort_order)
+VALUES(src.user_id,src.element_id,100);
+-- 0 rows: already favorited OR unavailable; distinguish via API check.
+
+DELETE FROM graph_user_favorite
+WHERE user_id=:user_id AND element_id=:element_id;
+-- Видалення обраного не потребує доступності елемента.
+UPDATE graph_user_favorite
+SET sort_order=:sort_order
+WHERE user_id=:user_id AND element_id=:element_id;
+*/
+
+/*
+-- 8.3 Обмежити доступ до існуючого елемента однією парою.
+-- :actor_id та IDs підставляються реальні, узгоджені з FK.
+-- Не залишайте одночасно NULL,NULL, якщо доступ треба обмежити.
+DECLARE
+  l_id NUMBER;
+BEGIN
+  SELECT id INTO l_id FROM graph_element WHERE code='PUMP' FOR UPDATE;
+  DELETE FROM graph_element_scope WHERE element_id=l_id;
+  INSERT INTO graph_element_scope(element_id,department_id,scheme_type_id,created_by)
+  VALUES(l_id,:department_id,:scheme_type_id,:actor_id);
+  COMMIT;
+END;
+/
+*/
+
+/*
+-- 8.4 Додати IMAGE після завантаження файлів до FILE_ASSETS.
+-- :render_asset_id — ID реально існуючого безпечного PNG/SVG.
+-- :original_asset_id і :thumbnail_asset_id можуть бути NULL.
+-- Якщо ORIGINAL і RENDER однакові, допустимий той самий asset ID.
+-- Перевірте права на asset, конвертацію, MIME, dimensions на API.
+DECLARE
+  l_cat NUMBER;
+  l_element NUMBER;
+  l_version NUMBER;
+BEGIN
+  SELECT id INTO l_cat FROM graph_category WHERE code='CUSTOM_IMAGES';
+  INSERT INTO graph_element(code,name,category_id,render_type,object_type,
+                            owner_department_id,created_by)
+  VALUES('CUSTOM_EQUIPMENT_001','Спеціальне обладнання',l_cat,'IMAGE','NODE',
+         :department_id,:actor_id)
+  RETURNING id INTO l_element;
+
+  INSERT INTO graph_element_scope(element_id,department_id,scheme_type_id,created_by)
+  VALUES(l_element,:department_id,:scheme_type_id,:actor_id);
+
+  graph_library_pkg.create_draft(l_element,NULL,120,80,
+    '[]','{"keepAspectRatio":true}',:actor_id,l_version,'Initial image');
+
+  INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+  VALUES(l_version,:render_asset_id,'RENDER');
+
+  IF :original_asset_id IS NOT NULL THEN
+    INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+    VALUES(l_version,:original_asset_id,'ORIGINAL');
+  END IF;
+  IF :thumbnail_asset_id IS NOT NULL THEN
+    INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+    VALUES(l_version,:thumbnail_asset_id,'THUMBNAIL');
+  END IF;
+
+  graph_library_pkg.publish_version(l_version,:actor_id);
+  COMMIT;
+EXCEPTION WHEN OTHERS THEN
+  ROLLBACK;
+  RAISE;
+END;
+/
+*/
+
+/*
+-- 8.5 Створити версію 2 програмного компонента, не змінюючи версію 1.
+-- Спочатку розгорнути pump_v2 у frontend (включно з SVG/PDF export).
+-- Старий pump_v1 не видаляється з реєстру.
+DECLARE
+  l_element NUMBER;
+  l_version NUMBER;
+BEGIN
+  SELECT id INTO l_element FROM graph_element WHERE code='PUMP';
+  graph_library_pkg.create_draft(l_element,'pump_v2',80,60,
+    '[{"id":"left","x":0,"y":0.5},{"id":"top","x":0.5,"y":0}]',
+    '{"strokeWidth":2}',:actor_id,l_version,'New geometry');
+  graph_library_pkg.publish_version(l_version,:actor_id);
+  COMMIT;
+EXCEPTION WHEN OTHERS THEN ROLLBACK; RAISE;
+END;
+/
+*/
+
+/*
+-- 8.6 Дані конкретної версії для існуючого вузла.
+-- Дозвіл на документ і факт використання цієї версії перевірено API.
+-- Не фільтрувати через ACTIVE або PUBLISHED: RETIRED також потрібна.
+SELECT e.id AS element_id,e.code,e.render_type,e.object_type,
+       v.id AS version_id,v.version_number,v.renderer_key,
+       v.default_width,v.default_height,v.anchors_json,v.default_props_json,
+       a.asset_id AS render_asset_id
+FROM graph_element_version v
+JOIN graph_element e ON e.id=v.element_id
+LEFT JOIN graph_element_asset a
+  ON a.element_version_id=v.id AND a.asset_role='RENDER'
+WHERE v.id=:version_id AND v.status IN ('PUBLISHED','RETIRED');
+
+-- При відновленні великої схеми отримуйте всі DISTINCT version_id одним
+-- batch-запитом (bind-масив/JSON_TABLE), а не N запитами по одному.
+*/
+
+/*
+-- 8.7 Графічний ресурс: API спочатку перевіряє доступ до каталогу
+-- або до авторизованої схеми, де використовується конкретна версія.
+-- Потім визначає asset_id через GRAPH_ELEMENT_ASSET, а не приймає
+-- довільний asset ID як дозвіл. Фактичні назви MIME/BLOB колонок
+-- FILE_ASSETS не відомі, тому тут lookup без читання BLOB.
+SELECT asset_id FROM graph_element_asset
+WHERE element_version_id=:version_id AND asset_role=:asset_role;
+-- Далі: existing DBManager fetch/stream FILE_ASSETS BLOB.
+-- Наприклад, якщо колонки фактично названі MIME_TYPE та FILE_BLOB:
+-- SELECT mime_type,file_blob FROM &&ASSET_TABLE WHERE &&ASSET_PK=:asset_id;
+-- Підставте реальні назви колонок; цей рядок не є частиною міграції.
+-- Не повертати весь BLOB у JSON каталогу.
+*/
+
+/*
+-- 8.8 Використання бібліотеки в DOC_OBJECT
+SELECT e.code,v.version_number,COUNT(*) AS object_count
+FROM &&DOC_TABLE d
+JOIN graph_element_version v ON v.id=d.graph_element_version_id
+JOIN graph_element e ON e.id=v.element_id
+GROUP BY e.code,v.version_number
+ORDER BY e.code,v.version_number;
+-- Для переліку документів JOIN до ваших DOC_VERSION/DOC_RESOURCE
+-- згідно фактичного DDL. Не вважайте COUNT(*) повним, якщо історичні
+-- snapshots ще не індексуються у DOC_OBJECT.
+*/
+
+/*
+-- 8.9 Архівація (не видалення).
+BEGIN
+  graph_library_pkg.archive_element(:element_id,:actor_id);
+  COMMIT;
+END;
+/
+*/
+
+-- ==========================================================
+-- 9. КОНТРОЛЬНІ ПЕРЕВІРКИ (read-only, можна виконувати)
+-- ==========================================================
+
+-- Активний елемент повинен мати одну опубліковану версію.
+SELECT e.id,e.code,COUNT(v.id) AS published_count
+FROM graph_element e LEFT JOIN graph_element_version v
+ON v.element_id=e.id AND v.status='PUBLISHED'
+WHERE e.status='ACTIVE'
+GROUP BY e.id,e.code HAVING COUNT(v.id)<>1;
+
+-- Опублікована IMAGE-версія повинна мати один RENDER.
+SELECT v.id,e.code,COUNT(a.id) AS render_count
+FROM graph_element_version v
+JOIN graph_element e ON e.id=v.element_id
+LEFT JOIN graph_element_asset a
+ON a.element_version_id=v.id AND a.asset_role='RENDER'
+WHERE e.render_type='IMAGE' AND v.status IN ('PUBLISHED','RETIRED')
+GROUP BY v.id,e.code HAVING COUNT(a.id)<>1;
+
+-- Категорії з циклічним батьківством (очікуємо 0 рядків).
+SELECT DISTINCT id,code FROM (
+  SELECT id,code,CONNECT_BY_ISCYCLE AS cycle_flag
+  FROM graph_category
+  START WITH id IS NOT NULL
+  CONNECT BY NOCYCLE PRIOR parent_id=id
+) WHERE cycle_flag=1;
+
+-- Активні елементи без правил: не доступні за замовчуванням.
+SELECT e.id,e.code FROM graph_element e
+WHERE e.status='ACTIVE'
+  AND NOT EXISTS (SELECT 1 FROM graph_element_scope s WHERE s.element_id=e.id);
+
+-- Очікування для свіжої БД після seed: 7 категорій, 5 елементів,
+-- 5 PUBLISHED версій, 5 scope, 0 assets, 0 favorites.
+SELECT 'CATEGORIES' AS entity,COUNT(*) AS cnt FROM graph_category
+UNION ALL SELECT 'ELEMENTS',COUNT(*) FROM graph_element
+UNION ALL SELECT 'VERSIONS',COUNT(*) FROM graph_element_version
+UNION ALL SELECT 'SCOPES',COUNT(*) FROM graph_element_scope
+UNION ALL SELECT 'ASSET_LINKS',COUNT(*) FROM graph_element_asset
+UNION ALL SELECT 'FAVORITES',COUNT(*) FROM graph_user_favorite;
+
+-- Перевірка негативних сценаріїв у тестовій БД:
+-- * дубль code / element+version / scope / favorite -> ORA-00001;
+-- * неіснуючий department/user/asset -> ORA-02291;
+-- * невалідний JSON чи width=0 -> ORA-02290;
+-- * зміна anchors опублікованої версії -> -20023;
+-- * видалення ресурсу опублікованої версії -> -20027;
+-- * публікація IMAGE без RENDER -> -20038;
+-- * друга PUBLISHED версія через прямий SQL -> ORA-00001;
+-- * видалення FILE_ASSETS, на який є FK -> ORA-02292;
+-- * публікація v2: v1 RETIRED, v2 PUBLISHED;
+-- * старий DOC_OBJECT зберігає v1, обране отримує v2;
+-- * зняли scope: нове додавання недоступне; читання старої
+--   схеми з дозволом на документ залишається можливим.
+-- * дві одночасні публікації: блокування батьківського element,
+--   максимум одна PUBLISHED; застаріла чернетка відхиляється.
+-- * перевірити, що job очищення не видаляє BLOB бібліотеки.
+-- * відсутній renderer_key у frontend -> помилка/placeholder,
+--   заборона додавання; не підставляти мовчки інший компонент.
+
+-- ==========================================================
+-- 10. ПАМ'ЯТКА ДЛЯ НАСТУПНОГО ЕТАПУ
+-- ==========================================================
+-- API route -> controller -> service -> repository -> DBManager.
+-- GET    /documents/:id/graphic-library   каталог + обране
+-- GET    /documents/:id/graphic-versions  batch версій із snapshot
+-- GET    /documents/:id/graphic-versions/:versionId/assets/:role
+-- PUT    /documents/:id/graphic-library/favorites/:elementId
+-- DELETE /graphic-library/favorites/:elementId
+-- PATCH  /graphic-library/favorites/order
+-- POST   /admin/graphic-library/elements
+-- POST   /admin/graphic-library/elements/:id/versions
+-- POST   /admin/graphic-library/versions/:id/publish
+-- PATCH  /admin/graphic-library/elements/:id/scope
+-- POST   /admin/graphic-library/elements/:id/archive
+--
+-- Zustand useGraphicLibraryStore: каталог, категорії, обране.
+-- Zustand useCanvasStore: конкретні об'єкти, не каталог.
+-- При додаванні libraryElementId, libraryElementCode,
+-- libraryElementVersionId, libraryElementVersion, type/renderer mapping;
+-- копіюються default props/anchors і розміри, але instance id новий.
+-- При копіюванні вузла саме library version зберігається, а externalId
+-- скидається за правилами копії схеми.
+-- При збереженні індексованого DOC_OBJECT FK і snapshot записуються
+-- в одній транзакції. Усі посилання на історичні ресурси зберігаються.
+-- Для renderer_key заборонено eval/dynamic import з довільного рядка:
+-- використовуйте локальний whitelist (graphicRegistry).
+--
+-- Статична перевірка структури SQL виконана при підготовці; фактичний запуск
+-- та компіляція на Oracle 21c залежать від вашої БД та зовнішніх FK.
+-- КІНЕЦЬ ПАКЕТА

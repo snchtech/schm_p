@@ -1,0 +1,1225 @@
+АЛЬБОМ СХЕМ — ЕТАП 2
+РЕЄСТРАЦІЯ НАЯВНИХ ПРОГРАМНИХ КОМПОНЕНТІВ У БД
+Next.js + React/Konva | Node.js / Express | Oracle 21c | JavaScript
+================================================================
+
+1. РІШЕННЯ ТА МЕЖІ ЕТАПУ
+------------------------
+
+На етапі 1 створено GRAPH_CATEGORY, GRAPH_ELEMENT, GRAPH_ELEMENT_SCOPE,
+GRAPH_ELEMENT_VERSION, GRAPH_ELEMENT_ASSET, GRAPH_USER_FAVORITE,
+GRAPH_CATALOG_V, GRAPH_LIBRARY_PKG та FK DOC_OBJECT.
+
+Етап 2 реєструє програмні COMPONENT-елементи, які зараз знаходяться
+у файлах Next.js. IMAGE/BLOB-каталог, API завантаження каталогу та UI
+обраного будуть наступними етапами. Не змінюємо чинний useCanvasStore,
+canvasController, панель інструментів чи старі snapshots.
+
+Реєстрація = додавання метаданих, а не перенесення JSX у Oracle.
+
+                  graphicManifest.json
+                  /                 \
+      Next.js graphicRegistry      Node.js CLI
+      renderer_key -> компонент    dry-run / apply
+                 |                  |
+          наявні Konva nodes      Oracle
+                                    |
+                          GRAPH_ELEMENT / VERSION
+
+Незмінні ідентифікатори:
+
+  code           = PUMP            логічний елемент
+  renderer_key   = pump_v1         конкретна реалізація у коді
+  id             = 25              локальний PK в БД
+  version_id     = 48              локальний PK графічної версії
+  version_number = 1               номер ревізії в БД
+
+Не використовуємо назви елементів для пошуку React-компонента.
+Не зашиваємо числові IDs Oracle у frontend.
+Не використовуємо eval, динамічний import за рядком з БД.
+Нові версії мають новий renderer_key, наприклад pump_v2. Сам номер
+version_number виділяє БД через GRAPH_LIBRARY_PKG.CREATE_DRAFT.
+Він не зобов'язаний збігатися із суфіксом renderer_key.
+
+Власність даних:
+  Код: renderer_key, сумісні реалізації, стартові props, анкори,
+       стартові розміри та пропозиція первинної категорії/назви.
+  БД: назва, опис, категорія, доступ, owner_department_id, статус,
+      обране, версії та їх публікація.
+
+Manifest потрібен як контрольований контракт розгортання.
+Один manifest зберігається в frontend repo. API копію отримує як
+артефакт релізу, а не редагує окремий довідник вручну.
+
+Важливо: під час етапу 1 вже могли бути зареєстровані 5 демонстраційних
+елементів. Дані нижче відповідають seed першого SQL-пакета, але це
+приклади. Перед реєстрацією перевірте справжні імена/розміри/анкори
+компонентів і відповідність версій. Опублікований seed не переписуємо:
+якщо відрізняється від реального компонента, створюємо новий ключ
+і нову чернетку. Якщо seed був помилково доступним у всіх підрозділах,
+змініть його GRAPH_ELEMENT_SCOPE окремою адміністраторською операцією.
+Синхронізація навмисно не надає та не відкликає існуючих доступів.
+
+
+2. СТРУКТУРА ФАЙЛІВ (FEATURE-SLICED DESIGN)
+------------------------------------------
+
+frontend/
+  src/
+    entities/
+      graphic-element/
+        model/
+          graphicManifest.json             -- єдине джерело метаданих
+        lib/
+          graphicRegistry.js               -- ключ -> компонент
+          legacyGraphicTypes.js            -- сумісність старих nodes
+        ui/
+          ... наявні компоненти ...        -- залишаються на місці
+  ... поточний EditorCanvas / NodeLayer ...
+
+api/
+  scripts/
+    graphic-library/
+      validateManifest.cjs
+      registrationPlan.cjs
+      oracleRegistration.cjs
+      register.cjs
+      registration.test.cjs
+      config/
+        graphicManifest.json               -- копія з frontend під реліз
+        registrationScopes.json           -- конфіг доступів, лише API
+  package.json
+
+CLI використовує CommonJS (.cjs), щоб працювати незалежно від "type"
+в package.json. Frontend — стандартний ES modules JavaScript.
+SQL залишається в repository oracleRegistration, сценарій register
+відповідає за orchestration/transaction, без Express endpoint.
+
+Окремий CLI, а не реєстрація під час startup або при кожному відкритті:
+    - не навантажує сервер;
+    - не виставляє DDL / привілеї запису у звичайному API;
+    - працює у maintenance/deployment режимі;
+    - запускається з довіреного робочого місця/CI адміністратором;
+    - використовує bind-параметри та одну транзакцію.
+
+
+3. FRONTEND — ЄДИНИЙ MANIFEST
+-----------------------------
+
+Файл: frontend/src/entities/graphic-element/model/graphicManifest.json
+
+>>> FILE graphicManifest.json
+{
+  "schemaVersion": 1,
+  "legacyRendererKeys": [],
+  "elements": [
+    {
+      "code": "GATE_VALVE",
+      "name": "Засувка",
+      "categoryCode": "VALVES",
+      "objectType": "NODE",
+      "rendererKey": "gate_valve_v1",
+      "width": 60,
+      "height": 36,
+      "anchors": [
+        {"id": "left", "x": 0, "y": 0.5},
+        {"id": "right", "x": 1, "y": 0.5}
+      ],
+      "defaultProps": {"strokeWidth": 2}
+    },
+    {
+      "code": "PUMP",
+      "name": "Насос",
+      "categoryCode": "PUMPS",
+      "objectType": "NODE",
+      "rendererKey": "pump_v1",
+      "width": 60,
+      "height": 60,
+      "anchors": [
+        {"id": "left", "x": 0, "y": 0.5},
+        {"id": "right", "x": 1, "y": 0.5}
+      ],
+      "defaultProps": {"strokeWidth": 2}
+    },
+    {
+      "code": "CHECK_VALVE",
+      "name": "Зворотний клапан",
+      "categoryCode": "VALVES",
+      "objectType": "NODE",
+      "rendererKey": "check_valve_v1",
+      "width": 60,
+      "height": 36,
+      "anchors": [
+        {"id": "left", "x": 0, "y": 0.5},
+        {"id": "right", "x": 1, "y": 0.5}
+      ],
+      "defaultProps": {"strokeWidth": 2}
+    },
+    {
+      "code": "TANK",
+      "name": "Резервуар",
+      "categoryCode": "TANKS",
+      "objectType": "NODE",
+      "rendererKey": "tank_v1",
+      "width": 80,
+      "height": 120,
+      "anchors": [
+        {"id": "top", "x": 0.5, "y": 0},
+        {"id": "bottom", "x": 0.5, "y": 1}
+      ],
+      "defaultProps": {"strokeWidth": 2}
+    },
+    {
+      "code": "BUILDING_DOOR",
+      "name": "Двері",
+      "categoryCode": "DOORS_WINDOWS",
+      "objectType": "NODE",
+      "rendererKey": "door_v1",
+      "width": 80,
+      "height": 80,
+      "anchors": [],
+      "defaultProps": {"strokeWidth": 2}
+    }
+  ]
+}
+<<< END FILE
+
+Наведені 5 компонентів відповідають прикладам попереднього SQL-пакета.
+Справжні імпорти, типи, геометрія і defaultProps беруться із вашої
+поточної бібліотеки. Якщо компонент має додаткові параметри,
+додайте JSON-сумісні властивості у defaultProps. Функції/React elements/
+Konva refs не записуємо.
+
+Анкори: тут узгоджений контракт x/y від 0 до 1 у локальних координатах
+елемента. Якщо ваші компоненти використовують абсолютні локальні
+координати, нормалізуйте при формуванні manifest, а у runtime
+конвертуйте x*width / y*height відповідно до чинного AnchorLayer.
+Не змінюйте на цьому етапі геометрію вже існуючих nodes.
+
+
+4. FRONTEND — GRAPHIC REGISTRY
+-------------------------------
+
+Файл: frontend/src/entities/graphic-element/lib/graphicRegistry.js
+
+>>> FILE graphicRegistry.js
+import manifest from '../model/graphicManifest.json';
+
+// Адаптуйте лише шляхи імпортів та назви під реальний репозиторій.
+// Не створюйте повторно компоненти, які вже існують.
+import GateValveNode from '../ui/GateValveNode';
+import PumpNode from '../ui/PumpNode';
+import CheckValveNode from '../ui/CheckValveNode';
+import TankNode from '../ui/TankNode';
+import DoorNode from '../ui/DoorNode';
+
+const renderers = Object.freeze({
+  gate_valve_v1: GateValveNode,
+  pump_v1: PumpNode,
+  check_valve_v1: CheckValveNode,
+  tank_v1: TankNode,
+  door_v1: DoorNode,
+});
+
+const registry = new Map(Object.entries(renderers));
+
+export function getGraphicRenderer(rendererKey) {
+  return registry.get(rendererKey) ?? null;
+}
+
+export function hasGraphicRenderer(rendererKey) {
+  return registry.has(rendererKey);
+}
+
+export function getRegisteredRendererKeys() {
+  return [...registry.keys()];
+}
+
+export function assertGraphicRegistry() {
+  const declared = [
+    ...manifest.elements.map(item => item.rendererKey),
+    ...manifest.legacyRendererKeys,
+  ];
+  const expected = new Set(declared);
+  if (expected.size !== declared.length) {
+    throw new Error('Duplicate rendererKey in manifest');
+  }
+  const missing = declared.filter(key => !registry.has(key));
+  const extra = [...registry.keys()].filter(key => !expected.has(key));
+  if (missing.length || extra.length) {
+    throw new Error(
+      'Graphic registry mismatch. Missing: ' + missing.join(', ') +
+      '; extra: ' + extra.join(', ')
+    );
+  }
+  return true;
+}
+
+export function getLocalGraphicDefinition(code) {
+  return manifest.elements.find(item => item.code === code) ?? null;
+}
+
+// Fail fast у dev/CI; у production викликайте при перевірці релізу,
+// щоб не приховувати помилки конфігурації.
+assertGraphicRegistry();
+<<< END FILE
+
+React-компонент реєструється посиланням на імпорт, а не текстом JSX.
+При майбутньому отриманні rendererKey із API:
+  const NodeComponent = getGraphicRenderer(version.rendererKey);
+  if (!NodeComponent) { /* показати placeholder / повідомлення */ }
+  <NodeComponent {...existingProps} />
+
+Поки що не замінюємо ваш існуючий NodeLayer і switch(type), бо це етап 3.
+Реєстр можна підключити поруч з існуючим renderer без зміни поведінки.
+
+Файл: frontend/src/entities/graphic-element/lib/legacyGraphicTypes.js
+
+>>> FILE legacyGraphicTypes.js
+// Приклад: замініть ключі на реальні старі node.type.
+// Ці ключі повинні лишатися незмінними для старих snapshots.
+const legacyTypes = new Map([
+  ['gateValve', 'gate_valve_v1'],
+  ['pump', 'pump_v1'],
+  ['checkValve', 'check_valve_v1'],
+  ['tank', 'tank_v1'],
+  ['door', 'door_v1'],
+]);
+
+export function resolveLegacyRendererKey(nodeType) {
+  return legacyTypes.get(nodeType) ?? null;
+}
+<<< END FILE
+
+Після реєстрації старі snapshots залишаються як були.
+Важливо не підмінити старий node.type актуальною версією з БД.
+Під час майбутньої міграції використовуйте явне зіставлення старого
+type -> element code + конкретна початкова версія. Не оновлюйте
+масово STABLE/HISTORY тільки через реєстрацію бібліотеки.
+
+
+5. КОНФІГ ПЕРВИННИХ ДОСТУПІВ
+----------------------------
+
+Файл: api/scripts/graphic-library/config/registrationScopes.json
+
+>>> FILE registrationScopes.json
+{}
+<<< END FILE
+
+Це безпечне значення за замовчуванням: нові елементи зареєструються
+як DRAFT і не з'являться в каталозі, поки адміністратор не надасть доступ.
+
+Якщо потрібно одразу додати обмежений scope при реєстрації НОВОГО
+елемента, замініть {} на, наприклад (ID умовні, замінити реальними):
+
+{
+  "PUMP": [
+    {"departmentId": 10, "schemeTypeId": 1}
+  ],
+  "BUILDING_DOOR": [
+    {"departmentId": null, "schemeTypeId": 2}
+  ]
+}
+
+NULL,NULL означає загальнодоступний елемент. CLI дозволяє такий
+scope лише з додатковим --allow-global-scope. Навіть при наявності
+цього прапора він не змінює scope вже існуючих елементів.
+Дані доступів не є частиною frontend manifest, бо це політика БД.
+
+
+6. API / CLI — ВАЛІДАЦІЯ MANIFEST
+--------------------------------
+
+Файл: api/scripts/graphic-library/validateManifest.cjs
+
+>>> FILE validateManifest.cjs
+'use strict';
+
+const assert = (ok, message) => {
+  if (!ok) throw new Error(message);
+};
+const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const codePattern = /^[A-Z0-9_]{1,100}$/;
+const keyPattern = /^[a-zA-Z0-9_]{1,100}$/;
+const validId = v => v === null || (Number.isSafeInteger(v) && v > 0);
+const validSize = v => typeof v === 'number' && Number.isFinite(v) &&
+  v > 0 && v <= 99999999.9999 &&
+  Number(v.toFixed(4)) === v;
+
+function validateManifest(m) {
+  assert(isObject(m) && m.schemaVersion === 1, 'Unsupported manifest schema');
+  assert(Array.isArray(m.elements), 'elements must be an array');
+  assert(Array.isArray(m.legacyRendererKeys), 'legacyRendererKeys must be an array');
+  assert(m.elements.length > 0, 'Empty manifest: refuse');
+  assert(m.elements.length <= 10000, 'Manifest too large');
+  const codes = new Set(), keys = new Set();
+  for (const e of m.elements) {
+    assert(isObject(e), 'Invalid element');
+    assert(typeof e.code === 'string' && codePattern.test(e.code),
+      'Invalid code: ' + e.code);
+    assert(!codes.has(e.code), 'Duplicate code: ' + e.code);
+    codes.add(e.code);
+    assert(typeof e.name === 'string' && e.name.trim() &&
+      [...e.name].length <= 250, e.code + ': invalid name');
+    assert(typeof e.categoryCode === 'string' && codePattern.test(e.categoryCode),
+      e.code + ': invalid categoryCode');
+    assert(['NODE','EDGE','ANNOTATION','ZVT','OTHER'].includes(e.objectType),
+      e.code + ': invalid objectType');
+    assert(typeof e.rendererKey === 'string' && keyPattern.test(e.rendererKey),
+      e.code + ': invalid rendererKey');
+    assert(!keys.has(e.rendererKey), 'Duplicate rendererKey: ' + e.rendererKey);
+    keys.add(e.rendererKey);
+    assert(validSize(e.width) && validSize(e.height), e.code + ': invalid dimensions');
+    assert(Array.isArray(e.anchors), e.code + ': anchors must be array');
+    const anchorIds = new Set();
+    for (const a of e.anchors) {
+      assert(isObject(a) && typeof a.id === 'string' && a.id.trim() &&
+        !anchorIds.has(a.id), e.code + ': duplicate/invalid anchor');
+      anchorIds.add(a.id);
+      for (const axis of ['x','y']) {
+        assert(typeof a[axis] === 'number' && Number.isFinite(a[axis]) &&
+          a[axis] >= 0 && a[axis] <= 1, e.code + ': anchor out of bounds');
+      }
+    }
+    assert(isObject(e.defaultProps), e.code + ': defaultProps must be object');
+    // Захист від небезпечного merge при майбутньому читанні JSON.
+    inspectJson(e.defaultProps);
+    inspectJson(e.anchors);
+    assert(Buffer.byteLength(JSON.stringify(e.anchors),'utf8') <= 1000000,
+      e.code + ': anchors too large');
+    assert(Buffer.byteLength(JSON.stringify(e.defaultProps),'utf8') <= 1000000,
+      e.code + ': props too large');
+  }
+  for (const key of m.legacyRendererKeys) {
+    assert(typeof key === 'string' && keyPattern.test(key),
+      'Invalid legacy renderer key');
+    assert(!keys.has(key), 'Duplicate legacy renderer key: ' + key);
+    keys.add(key);
+  }
+  return m;
+}
+
+function inspectJson(value, depth = 0) {
+  assert(depth <= 30, 'JSON too deeply nested');
+  if (Array.isArray(value)) {
+    for (const v of value) inspectJson(v, depth + 1);
+  } else if (isObject(value)) {
+    for (const [key, v] of Object.entries(value)) {
+      assert(!['__proto__','constructor','prototype'].includes(key),
+        'Forbidden JSON key: ' + key);
+      inspectJson(v, depth + 1);
+    }
+  } else {
+    assert(value === null || ['string','number','boolean'].includes(typeof value),
+      'Non-JSON property');
+    if (typeof value === 'number') assert(Number.isFinite(value), 'Invalid number');
+  }
+}
+
+function validateScopes(scopes, manifest, allowGlobal) {
+  assert(isObject(scopes), 'Scopes must be object');
+  const codes = new Set(manifest.elements.map(e => e.code));
+  for (const [code, list] of Object.entries(scopes)) {
+    assert(codes.has(code), 'Scope references unknown manifest code: ' + code);
+    assert(Array.isArray(list), code + ': scopes must be array');
+    const seen = new Set();
+    for (const s of list) {
+      assert(isObject(s) && validId(s.departmentId) && validId(s.schemeTypeId),
+        code + ': scope IDs must be positive safe integers or null');
+      assert(allowGlobal || s.departmentId !== null || s.schemeTypeId !== null,
+        code + ': NULL,NULL requires --allow-global-scope');
+      const key = JSON.stringify([s.departmentId,s.schemeTypeId]);
+      assert(!seen.has(key), code + ': duplicate scope');
+      seen.add(key);
+    }
+    assert(!(list.length > 1 && list.some(s =>
+      s.departmentId === null && s.schemeTypeId === null)),
+      code + ': global scope makes other rules redundant');
+  }
+  return scopes;
+}
+
+module.exports = { validateManifest, validateScopes };
+<<< END FILE
+
+
+7. API / CLI — ПЛАН СИНХРОНІЗАЦІЇ
+---------------------------------
+
+Правила:
+
+  Немає code у БД:
+     CREATE_ELEMENT + CREATE_DRAFT.
+     Якщо є явний scope та --publish-new, публікуємо новий елемент.
+  code вже є і renderer_key/параметри ідентичні:
+     SKIP. Нічого не оновлюємо.
+  code вже є, renderer_key новий:
+     CREATE_VERSION_DRAFT (лише --allow-new-version).
+     Не публікуємо автоматично, навіть якщо --publish-new.
+  той самий renderer_key, інша геометрія/props:
+     CONFLICT. Новий ключ і нова версія потрібні, не UPDATE.
+  code вже має IMAGE або інший object_type:
+     CONFLICT.
+  ARCHIVED:
+     SKIP_ARCHIVED, не відновлюємо.
+  PUBLISHED/RETIRED renderer_key відсутній у manifest та legacy:
+     CONFLICT: цей deployment може зламати історичні схеми.
+  елемент у БД відсутній у manifest:
+     Не видаляємо, не архівуємо.
+
+Для простоти один rendererKey у цьому пакеті позначає один
+програмний елемент та один контракт геометрії. Якщо ви свідомо
+маєте кілька елементів з одним компонентом, дайте їм окремі ключі,
+які можуть посилатися на один React компонент у registry.
+
+Файл: api/scripts/graphic-library/registrationPlan.cjs
+
+>>> FILE registrationPlan.cjs
+'use strict';
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort()
+      .map(key => [key, canonical(value[key])]));
+  }
+  return value;
+}
+
+function sameJson(text, value) {
+  return JSON.stringify(canonical(JSON.parse(text))) ===
+    JSON.stringify(canonical(value));
+}
+
+function comparePayload(version, item) {
+  return Number(version.DEFAULT_WIDTH) === item.width &&
+    Number(version.DEFAULT_HEIGHT) === item.height &&
+    sameJson(version.ANCHORS_JSON, item.anchors) &&
+    sameJson(version.DEFAULT_PROPS_JSON, item.defaultProps);
+}
+
+function makePlan(manifest, state, options = {}) {
+  const elements = new Map(state.elements.map(row => [row.CODE,row]));
+  const categories = new Map(state.categories.map(row => [row.CODE,row]));
+  const keys = new Set([
+    ...manifest.elements.map(item => item.rendererKey),
+    ...manifest.legacyRendererKeys,
+  ]);
+  const byElement = new Map(), byRenderer = new Map();
+  for (const v of state.versions) {
+    if (!byElement.has(v.ELEMENT_ID)) byElement.set(v.ELEMENT_ID, []);
+    byElement.get(v.ELEMENT_ID).push(v);
+    if (v.RENDERER_KEY) {
+      if (!byRenderer.has(v.RENDERER_KEY)) byRenderer.set(v.RENDERER_KEY, []);
+      byRenderer.get(v.RENDERER_KEY).push(v);
+    }
+  }
+  const plan = [], issues = [], warnings = [];
+  // Історичні та архівні записи теж мусять лишатися підтримуваними.
+  for (const v of state.versions) {
+    if (['PUBLISHED','RETIRED'].includes(v.STATUS) &&
+        (!v.RENDERER_KEY || !keys.has(v.RENDERER_KEY))) {
+      issues.push('Unsupported historical renderer: ' + v.RENDERER_KEY +
+        ' (' + v.CODE + ', version_id=' + v.ID + ')');
+    }
+  }
+
+  for (const item of manifest.elements) {
+    const e = elements.get(item.code);
+    const category = categories.get(item.categoryCode);
+    const scopes = options.scopes?.[item.code] ?? [];
+    const conflict = message => {
+      issues.push(item.code + ': ' + message);
+      plan.push({ action:'CONFLICT', code:item.code, reason:message });
+    };
+    if (e && (e.RENDER_TYPE !== 'COMPONENT' || e.OBJECT_TYPE !== item.objectType)) {
+      conflict('code exists with incompatible type'); continue;
+    }
+    if (e?.STATUS === 'ARCHIVED') {
+      plan.push({ action:'SKIP_ARCHIVED', code:item.code }); continue;
+    }
+    const usedElsewhere = (byRenderer.get(item.rendererKey) ?? [])
+      .some(v => !e || v.ELEMENT_ID !== e.ID);
+    if (usedElsewhere) {
+      conflict('rendererKey belongs to another element'); continue;
+    }
+    if (!e) {
+      if (!category || category.IS_ACTIVE !== 1) {
+        conflict('missing/inactive initial category ' + item.categoryCode);
+        continue;
+      }
+      if (options.publishNew && !scopes.length) {
+        conflict('--publish-new requires an explicit initial scope');
+        continue;
+      }
+      plan.push({
+        action:'CREATE_ELEMENT', code:item.code, item,
+        categoryId:category.ID, scopes, publish:Boolean(options.publishNew),
+      });
+      continue;
+    }
+
+    // Ніколи не змінюємо адміністраторські name/category/status/scope.
+    if (e.NAME !== item.name || e.CATEGORY_CODE !== item.categoryCode) {
+      warnings.push(item.code + ': DB name/category differ; DB retained');
+    }
+    if (scopes.length) warnings.push(item.code + ': existing scope retained');
+
+    const versions = byElement.get(e.ID) ?? [];
+    const exactKey = versions.filter(v => v.RENDERER_KEY === item.rendererKey);
+    if (exactKey.length > 1) {
+      conflict('multiple DB versions use the same rendererKey; manual review');
+      continue;
+    }
+    if (exactKey.length === 1) {
+      const v = exactKey[0];
+      if (!comparePayload(v,item)) {
+        conflict('same rendererKey has different payload; use a new rendererKey');
+      } else {
+        if (v.STATUS === 'RETIRED') {
+          warnings.push(item.code + ': rendererKey is RETIRED; no re-publication');
+        }
+        plan.push({ action:'SKIP', code:item.code, versionId:v.ID, status:v.STATUS });
+      }
+      continue;
+    }
+    if (!options.allowNewVersion && versions.length) {
+      conflict('new rendererKey for existing element; use --allow-new-version');
+      continue;
+    }
+    if (options.publishNew) {
+      warnings.push(item.code + ': existing element gets only a draft');
+    }
+    plan.push({ action:'CREATE_VERSION_DRAFT', code:item.code,
+      item, elementId:e.ID });
+  }
+  return { plan, issues, warnings };
+}
+
+module.exports = { makePlan, comparePayload };
+<<< END FILE
+
+Якщо категорія не існує, спочатку створіть її на рівні GRAPH_CATEGORY,
+а не дозволяйте CLI вигадувати ієрархію. Наприклад, після перевірки:
+
+INSERT INTO graph_category(code,name,parent_id)
+SELECT 'ELECTRIC_MOTORS','Електродвигуни',id
+FROM graph_category WHERE code='EQUIPMENT';
+COMMIT;
+
+Для існуючого елемента відмінна/відсутня категорія manifest не є
+причиною зміни в БД: категорія, яку встановив адміністратор, має пріоритет.
+
+
+8. API / CLI — ORACLE REPOSITORY
+--------------------------------
+
+Файл: api/scripts/graphic-library/oracleRegistration.cjs
+
+>>> FILE oracleRegistration.cjs
+'use strict';
+
+const oracledb = require('oracledb');
+
+// Використовується тільки в окремому CLI-процесі, не змінює глобальні
+// налаштування node-oracledb у працюючому Express API.
+oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
+oracledb.fetchAsString = [oracledb.CLOB];
+
+async function loadState(conn) {
+  // Виключно метадані COMPONENT, без BLOB.
+  const categories = (await conn.execute(
+    'SELECT id,code,is_active FROM graph_category'
+  )).rows;
+  // Усі типи потрібні для виявлення колізій code.
+  const elements = (await conn.execute(`
+    SELECT e.id,e.code,e.name,e.render_type,e.object_type,e.status,
+           c.code AS category_code
+      FROM graph_element e JOIN graph_category c ON c.id=e.category_id
+  `)).rows;
+  const versions = (await conn.execute(`
+    SELECT v.id,v.element_id,e.code,v.version_number,v.renderer_key,
+           v.default_width,v.default_height,v.anchors_json,
+           v.default_props_json,v.status
+      FROM graph_element_version v
+      JOIN graph_element e ON e.id=v.element_id
+     WHERE e.render_type='COMPONENT'
+  `)).rows;
+  return { categories, elements, versions };
+}
+
+async function lockRegistration(conn) {
+  // Застосовувати тільки у короткому контрольованому вікні реєстрації.
+  // Серіалізує CLI та конкурентні записи GRAPH_ELEMENT; NOWAIT fail fast.
+  await conn.execute('LOCK TABLE graph_element IN SHARE ROW EXCLUSIVE MODE NOWAIT');
+}
+
+async function createElement(conn, op, actorId) {
+  const result = await conn.execute(`
+    INSERT INTO graph_element(code,name,category_id,render_type,object_type,created_by)
+    VALUES (:code,:name,:categoryId,'COMPONENT',:objectType,:actorId)
+    RETURNING id INTO :elementId
+  `, {
+    code:op.item.code, name:op.item.name, categoryId:op.categoryId,
+    objectType:op.item.objectType, actorId,
+    elementId:{dir:oracledb.BIND_OUT,type:oracledb.NUMBER},
+  }, {autoCommit:false});
+  const id = result.outBinds.elementId[0];
+  for (const s of op.scopes) {
+    await conn.execute(`
+      INSERT INTO graph_element_scope(element_id,department_id,scheme_type_id,created_by)
+      VALUES(:elementId,:departmentId,:schemeTypeId,:actorId)
+    `, {
+      elementId:id, departmentId:s.departmentId, schemeTypeId:s.schemeTypeId,
+      actorId,
+    }, {autoCommit:false});
+  }
+  return id;
+}
+
+async function createDraft(conn, elementId, item, actorId) {
+  const result = await conn.execute(`
+    BEGIN
+      graph_library_pkg.create_draft(
+        p_element_id => :elementId,
+        p_renderer_key => :rendererKey,
+        p_width => :width,
+        p_height => :height,
+        p_anchors_json => :anchorsJson,
+        p_props_json => :propsJson,
+        p_actor_id => :actorId,
+        p_version_id => :versionId,
+        p_change_note => :changeNote
+      );
+    END;
+  `, {
+    elementId, rendererKey:item.rendererKey, width:item.width, height:item.height,
+    anchorsJson:{val:JSON.stringify(item.anchors),type:oracledb.CLOB},
+    propsJson:{val:JSON.stringify(item.defaultProps),type:oracledb.CLOB},
+    actorId, versionId:{dir:oracledb.BIND_OUT,type:oracledb.NUMBER},
+    changeNote:'Registered from frontend manifest',
+  }, {autoCommit:false});
+  return result.outBinds.versionId;
+}
+
+async function publish(conn, versionId, actorId) {
+  await conn.execute(`
+    BEGIN graph_library_pkg.publish_version(:versionId,:actorId); END;
+  `, {versionId,actorId}, {autoCommit:false});
+}
+
+async function applyPlan(conn, plan, actorId) {
+  const result = [];
+  for (const op of plan) {
+    if (op.action === 'CREATE_ELEMENT') {
+      const elementId = await createElement(conn,op,actorId);
+      const versionId = await createDraft(conn,elementId,op.item,actorId);
+      if (op.publish) await publish(conn,versionId,actorId);
+      result.push({code:op.code,elementId,versionId,
+        status:op.publish?'PUBLISHED':'DRAFT'});
+    } else if (op.action === 'CREATE_VERSION_DRAFT') {
+      // Блокуємо parent перед create_draft; інші адмінські операції
+      // мають використовувати той самий порядок element -> version.
+      await conn.execute(
+        'SELECT id FROM graph_element WHERE id=:id FOR UPDATE NOWAIT',
+        {id:op.elementId}
+      );
+      const versionId = await createDraft(conn,op.elementId,op.item,actorId);
+      result.push({code:op.code,elementId:op.elementId,versionId,status:'DRAFT'});
+    } else if (!['SKIP','SKIP_ARCHIVED'].includes(op.action)) {
+      throw new Error('Refusing unsafe plan action: ' + op.action);
+    }
+  }
+  return result;
+}
+
+module.exports = { loadState, lockRegistration, applyPlan };
+<<< END FILE
+
+Після створення draft викликаємо раніше розроблений PL/SQL package.
+create_draft повертає OUT NUMBER як скаляр, INSERT RETURNING — масив
+значень. Відмінність враховано у коді.
+
+Якщо ваш DBManager вже має withTransaction, ви можете замінити прямий
+getConnection у наступному файлі на нього. Важливо, щоб loadState,
+lockRegistration та applyPlan працювали на одному connection.
+Не використовуйте autoCommit:true у DBManager для цих операцій.
+CLI потребує довіреного облікового запису власника графічних таблиць
+або спеціальної deployment-схеми з необхідними мінімальними правами
+і відповідним current_schema. Звичайному API ці права не потрібні.
+
+
+9. CLI — ТОЧКА ВХОДУ
+--------------------
+
+Файл: api/scripts/graphic-library/register.cjs
+
+>>> FILE register.cjs
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const oracledb = require('oracledb');
+const {validateManifest,validateScopes} = require('./validateManifest.cjs');
+const {makePlan} = require('./registrationPlan.cjs');
+const {loadState,lockRegistration,applyPlan} = require('./oracleRegistration.cjs');
+
+const allowedFlags = new Set([
+  '--apply','--publish-new','--allow-new-version','--allow-global-scope'
+]);
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file,'utf8'));
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  for (const flag of args) {
+    if (!allowedFlags.has(flag)) throw new Error('Unknown flag: ' + flag);
+  }
+  const flags = new Set(args);
+  const apply = flags.has('--apply');
+  const publishNew = flags.has('--publish-new');
+  const allowNewVersion = flags.has('--allow-new-version');
+  const allowGlobal = flags.has('--allow-global-scope');
+
+  const manifest = validateManifest(readJson(
+    path.join(__dirname,'config','graphicManifest.json')
+  ));
+  const scopes = validateScopes(readJson(
+    path.join(__dirname,'config','registrationScopes.json')
+  ),manifest,allowGlobal);
+
+  const actorId = process.env.GRAPH_ACTOR_ID
+    ? Number(process.env.GRAPH_ACTOR_ID) : null;
+  if (actorId !== null && (!Number.isSafeInteger(actorId) || actorId <= 0)) {
+    throw new Error('Invalid GRAPH_ACTOR_ID');
+  }
+  if (apply && actorId === null) {
+    throw new Error('GRAPH_ACTOR_ID is required for apply (existing app user ID)');
+  }
+
+  for (const key of ['ORACLE_USER','ORACLE_PASSWORD','ORACLE_CONNECT_STRING']) {
+    if (!process.env[key]) throw new Error('Missing environment variable ' + key);
+  }
+
+  const conn = await oracledb.getConnection({
+    user:process.env.ORACLE_USER,
+    password:process.env.ORACLE_PASSWORD,
+    connectString:process.env.ORACLE_CONNECT_STRING,
+  });
+  try {
+    conn.callTimeout = 15000;
+    // Два запуски apply не можуть паралельно побудувати план і додати
+    // той самий code. Dry-run лише читає і не тримає блокування.
+    if (apply) await lockRegistration(conn);
+    const state = await loadState(conn);
+    const result = makePlan(manifest,state,{scopes,publishNew,allowNewVersion});
+    console.log(apply?'APPLY PLAN':'DRY RUN — NO WRITES');
+    console.table(result.plan.map(({action,code,status,reason}) =>
+      ({action,code,status:status??'',reason:reason??''})));
+    for (const message of result.warnings) console.warn('WARN:',message);
+    for (const message of result.issues) console.error('CONFLICT:',message);
+    if (result.issues.length) throw new Error('Plan has conflicts: no changes applied');
+    if (!apply) {
+      await conn.rollback();
+      return;
+    }
+    const registered = await applyPlan(conn,result.plan,actorId);
+    await conn.commit();
+    console.log('Registration committed, changed:',registered.length);
+    console.table(registered);
+  } catch (error) {
+    await conn.rollback().catch(rollbackError =>
+      console.error('Rollback failed:',rollbackError.message));
+    throw error;
+  } finally {
+    await conn.close();
+  }
+}
+
+main().catch(error => {
+  console.error('Registration failed:',error.message);
+  process.exitCode = 1;
+});
+<<< END FILE
+
+Встановлення: якщо в API вже встановлено oracledb, нічого додаткового.
+Інакше npm install oracledb (версія, сумісна з вашим Node.js).
+Для сучасного node-oracledb Thin mode не потребує Instant Client;
+якщо ваш проєкт використовує Thick mode, ініціалізуйте його так само,
+як у поточному DBManager перед getConnection.
+
+Не зберігайте ORACLE_PASSWORD в git. Використовуйте секрети CI
+або локальний файл .env, виключений з git, через Node --env-file
+(Node.js 20.6+). Потрібні змінні:
+
+ORACLE_USER=YOUR_DEPLOYMENT_USER
+ORACLE_PASSWORD=YOUR_SECRET
+ORACLE_CONNECT_STRING=hostname:1521/service_name
+GRAPH_ACTOR_ID=123
+
+ID 123 — умовний, повинен існувати у вашій таблиці користувачів.
+Не передавайте логін/пароль у параметрах командного рядка.
+
+
+10. КОМАНДИ ЗАПУСКУ
+------------------
+
+Додайте в API package.json тільки ці ключі до поточних scripts
+(не замінюйте весь package.json):
+
+"graph:check": "node scripts/graphic-library/register.cjs",
+"graph:register": "node scripts/graphic-library/register.cjs --apply",
+"graph:test": "node --test scripts/graphic-library/registration.test.cjs"
+
+Перед запуском скопіюйте graphicManifest.json з frontend repo в
+api/scripts/graphic-library/config/graphicManifest.json. Наприклад,
+якщо репозиторії розташовані поруч:
+
+  cp ../frontend/src/entities/graphic-element/model/graphicManifest.json scripts/graphic-library/config/graphicManifest.json
+
+Для CI використайте артефакт того ж commit/release, який розгортаєте
+на frontend; оновлюйте копію автоматично. Не зберігайте дві незалежні
+версії manifest. Перевірка sha256sum обох файлів перед релізом корисна.
+
+0. Перед роботою перевірити, що SQL-пакет етапу 1 вже застосовано.
+1. npm run graph:test
+2. npm run graph:check
+   Без --apply читаємо Oracle і виводимо план. Жодних INSERT/UPDATE.
+3. Вивчити конфлікти, попередження, категорії, renderer keys.
+4. npm run graph:register
+   Реєструє елементи як DRAFT, не змінює існуючі записи.
+5. Повторити npm run graph:check — повинно бути SKIP для нових записів.
+6. Відкрити адмінську операцію публікації після встановлення scope,
+   або для НОВИХ елементів провести окремий запуск із прапорами нижче.
+
+Опціонально: одночасна реєстрація / публікація ЛИШЕ нових елементів
+з явним initial scope з config/registrationScopes.json:
+
+  npm run graph:check -- --publish-new
+  npm run graph:register -- --publish-new
+
+Якщо scope NULL,NULL дійсно потрібний:
+  npm run graph:register -- --publish-new --allow-global-scope
+
+Якщо доданий новий rendererKey існуючого елемента:
+  npm run graph:check -- --allow-new-version
+  npm run graph:register -- --allow-new-version
+
+На існуючому елементі новий rendererKey створить DRAFT, не публікує.
+Якщо елемент вже було зареєстровано як DRAFT, повторний запуск із
+--publish-new не публікує його автоматично: він вже не новий.
+Використайте окрему адмінську публікацію з секції 12.
+
+Наприклад, під Windows PowerShell з Node 20.6+:
+  node --env-file=.env scripts/graphic-library/register.cjs
+  node --env-file=.env scripts/graphic-library/register.cjs --apply
+
+Реєстрацію виконуйте при відсутності паралельного адміністрування
+графічної бібліотеки. LOCK TABLE може короткочасно блокувати DML до
+GRAPH_ELEMENT, а NOWAIT може відхилити запуск; не запускайте в циклі
+і не розширюйте транзакцію до інших задач. При ORA-00054 відкласти
+запуск до вікна без змін. FK та UNIQUE залишаються останнім захистом.
+Якщо з'єднання втрачено під час COMMIT, його результат може бути
+невідомий; спочатку повторіть dry-run, не застосовуйте сліпий retry.
+
+
+11. ПРИКЛАД ДОДАВАННЯ НОВОГО ПРОГРАМНОГО КОМПОНЕНТА
+----------------------------------------------------
+
+Нехай ви вже маєте MotorNode.jsx. Робити це потрібно у два місця:
+
+1. В graphicManifest.json у elements додайте об'єкт:
+
+{
+  "code": "ELECTRIC_MOTOR",
+  "name": "Електродвигун",
+  "categoryCode": "ELECTRIC_MOTORS",
+  "objectType": "NODE",
+  "rendererKey": "electric_motor_v1",
+  "width": 60,
+  "height": 60,
+  "anchors": [
+    {"id":"left","x":0,"y":0.5},
+    {"id":"right","x":1,"y":0.5}
+  ],
+  "defaultProps":{"strokeWidth":2}
+}
+
+2. В graphicRegistry.js:
+   import MotorNode from '../ui/MotorNode';
+   і в renderers:
+   electric_motor_v1: MotorNode,
+
+3. Переконайтеся, що категорія ELECTRIC_MOTORS існує у БД.
+4. Скопіюйте manifest у CLI config, запустіть dry-run та apply.
+5. Для публікації встановіть scope admin-операцією.
+
+Приклад результату:
+
+GRAPH_ELEMENT
+  id = 105, code = ELECTRIC_MOTOR, status = DRAFT, render_type = COMPONENT
+GRAPH_ELEMENT_VERSION
+  id = 208, element_id = 105, version_number = 1,
+  renderer_key = electric_motor_v1, status = DRAFT
+
+Числові ID наведені умовно, Oracle генерує їх автоматично.
+
+
+12. НОВА ВЕРСІЯ / ПУБЛІКАЦІЯ
+----------------------------
+
+Якщо змінилася графіка насоса або anchor contract:
+  - залиште PumpNode як стару реалізацію;
+  - додайте PumpNodeV2;
+  - у manifest для PUMP замініть rendererKey на pump_v2 та payload;
+  - у legacyRendererKeys додайте "pump_v1";
+  - у graphicRegistry залиште pump_v1: PumpNode,
+    додайте pump_v2: PumpNodeV2.
+  - у legacyGraphicTypes стару прив'язку не змінюйте.
+
+Приклад секції manifest:
+
+  "legacyRendererKeys": ["pump_v1"]
+
+Після розгортання frontend, який вміє обидві версії, запускаємо:
+  npm run graph:register -- --allow-new-version
+
+Нову чернетку публікуємо тільки після перевірки рендера, анкорів,
+SVG/PDF export та сумісності історичних схем. У SQL Developer
+підставте справжні bind variables або їх значення:
+
+BEGIN
+  graph_library_pkg.publish_version(
+    p_version_id => :version_id,
+    p_actor_id   => :actor_id
+  );
+  COMMIT;
+EXCEPTION WHEN OTHERS THEN
+  ROLLBACK;
+  RAISE;
+END;
+/
+
+Якщо це перша версія нового елемента, спочатку надайте scope.
+Цей приклад потрібно запускати окремо; використовувати реальний
+department_id/scheme_type_id та перевірити роль адміністратора:
+
+DECLARE
+  l_element_id NUMBER;
+BEGIN
+  SELECT id INTO l_element_id
+  FROM graph_element WHERE code=:element_code FOR UPDATE;
+  INSERT INTO graph_element_scope(element_id,department_id,
+                                  scheme_type_id,created_by)
+  VALUES(l_element_id,:department_id,:scheme_type_id,:actor_id);
+  COMMIT;
+END;
+/
+
+Перед публікацією переконайтеся, що саме потрібна DRAFT-версія та всі
+активні frontend клієнти підтримують її ключ. За потреби перезавантажте
+старі відкриті редактори після релізу. Розгортання коду й публікація
+БД мають бути узгодженими; rollback релізу не повинен прибрати
+rendererKey, який уже використовується схемами.
+
+
+13. SQL-ПЕРЕВІРКА РЕЗУЛЬТАТУ
+----------------------------
+
+SELECT e.id,e.code,e.name,c.code AS category_code,e.status,
+       v.id AS version_id,v.version_number,v.renderer_key,v.status AS version_status
+FROM graph_element e
+JOIN graph_category c ON c.id=e.category_id
+LEFT JOIN graph_element_version v ON v.element_id=e.id
+WHERE e.render_type='COMPONENT'
+ORDER BY e.code,v.version_number;
+
+SELECT e.code,v.renderer_key,s.department_id,s.scheme_type_id
+FROM graph_element e
+LEFT JOIN graph_element_scope s ON s.element_id=e.id
+LEFT JOIN graph_element_version v ON v.element_id=e.id AND v.status='PUBLISHED'
+WHERE e.render_type='COMPONENT'
+ORDER BY e.code,s.department_id,s.scheme_type_id;
+
+SELECT * FROM graph_catalog_v
+WHERE render_type='COMPONENT' ORDER BY code;
+
+GRAPH_CATALOG_V не включає DRAFT або ARCHIVED, але сама по собі
+не фільтрує доступність підрозділу. Для реального користувача
+ще потрібна перевірка прав і GRAPH_ELEMENT_SCOPE (етап 3).
+
+Перевірка пов'язаних документів — з попереднього пакета:
+  select e.code,v.version_number,count(*)
+  from doc_object d
+  join graph_element_version v on v.id=d.graph_element_version_id
+  join graph_element e on e.id=v.element_id
+  group by e.code,v.version_number;
+
+Не запускайте масове оновлення існуючих DOC_OBJECT: для старих
+схем попередньо потрібне явне зіставлення фактичних node.type.
+
+
+14. ТЕСТИ (НЕ ПОТРЕБУЮТЬ ORACLE)
+-------------------------------
+
+Файл: api/scripts/graphic-library/registration.test.cjs
+
+>>> FILE registration.test.cjs
+'use strict';
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {validateManifest,validateScopes} = require('./validateManifest.cjs');
+const {makePlan} = require('./registrationPlan.cjs');
+
+const item = {
+  code:'PUMP',name:'Насос',categoryCode:'PUMPS',objectType:'NODE',
+  rendererKey:'pump_v1',width:60,height:60,
+  anchors:[{id:'left',x:0,y:0.5}],defaultProps:{strokeWidth:2},
+};
+const manifest = () => ({
+  schemaVersion:1,legacyRendererKeys:[],elements:[structuredClone(item)],
+});
+const state = () => ({
+  categories:[{ID:1,CODE:'PUMPS',IS_ACTIVE:1}],elements:[],versions:[],
+});
+function existing(status='ACTIVE',versionStatus='PUBLISHED') {
+  const db=state();
+  db.elements.push({
+    ID:10,CODE:'PUMP',NAME:'Назва адміністратора',CATEGORY_CODE:'OTHER',
+    RENDER_TYPE:'COMPONENT',OBJECT_TYPE:'NODE',STATUS:status,
+  });
+  db.versions.push({
+    ID:20,ELEMENT_ID:10,CODE:'PUMP',RENDERER_KEY:'pump_v1',
+    DEFAULT_WIDTH:60,DEFAULT_HEIGHT:60,
+    ANCHORS_JSON:'[{"y":0.5,"id":"left","x":0}]',
+    DEFAULT_PROPS_JSON:'{"strokeWidth":2}',STATUS:versionStatus,
+  });
+  return db;
+}
+
+test('manifest validates', () => assert.doesNotThrow(()=>validateManifest(manifest())));
+test('duplicate code rejected', () => {
+  const m=manifest(); m.elements.push(structuredClone(item));
+  assert.throws(()=>validateManifest(m),/Duplicate code/);
+});
+test('anchor out of bounds rejected', () => {
+  const m=manifest(); m.elements[0].anchors[0].x=1.5;
+  assert.throws(()=>validateManifest(m),/out of bounds/);
+});
+test('global grant explicitly required', () => {
+  const s={PUMP:[{departmentId:null,schemeTypeId:null}]};
+  assert.throws(()=>validateScopes(s,manifest(),false),/allow-global/);
+  assert.doesNotThrow(()=>validateScopes(s,manifest(),true));
+});
+test('new component creates draft', () => {
+  const p=makePlan(manifest(),state());
+  assert.equal(p.plan[0].action,'CREATE_ELEMENT');
+  assert.equal(p.plan[0].publish,false);
+  assert.deepEqual(p.issues,[]);
+});
+test('new publish requires scope', () => {
+  const p=makePlan(manifest(),state(),{publishNew:true});
+  assert.equal(p.plan[0].action,'CONFLICT');
+});
+test('new publish with explicit scope is planned', () => {
+  const p=makePlan(manifest(),state(),{publishNew:true,
+    scopes:{PUMP:[{departmentId:10,schemeTypeId:1}]}});
+  assert.equal(p.plan[0].publish,true);
+  assert.deepEqual(p.issues,[]);
+});
+test('existing matching version skipped; DB name and category preserved', () => {
+  const p=makePlan(manifest(),existing());
+  assert.equal(p.plan[0].action,'SKIP');
+  assert.equal(p.warnings.length,1);
+});
+test('existing draft is not republished', () => {
+  const p=makePlan(manifest(),existing('DRAFT','DRAFT'),{publishNew:true});
+  assert.equal(p.plan[0].action,'SKIP');
+});
+test('archived remains archived', () => {
+  const p=makePlan(manifest(),existing('ARCHIVED'));
+  assert.equal(p.plan[0].action,'SKIP_ARCHIVED');
+});
+test('changed payload with same key conflicts', () => {
+  const m=manifest(); m.elements[0].width=80;
+  const p=makePlan(m,existing());
+  assert.equal(p.plan[0].action,'CONFLICT');
+});
+test('new explicit version creates only draft', () => {
+  const m=manifest();
+  m.elements[0].rendererKey='pump_v2';
+  m.legacyRendererKeys.push('pump_v1');
+  const p=makePlan(m,existing(),{allowNewVersion:true,publishNew:true});
+  assert.equal(p.plan[0].action,'CREATE_VERSION_DRAFT');
+  assert.deepEqual(p.issues,[]);
+});
+test('new version without explicit flag conflicts', () => {
+  const m=manifest();
+  m.elements[0].rendererKey='pump_v2';
+  m.legacyRendererKeys.push('pump_v1');
+  const p=makePlan(m,existing());
+  assert.equal(p.plan[0].action,'CONFLICT');
+});
+test('missing historical renderer blocks deploy plan', () => {
+  const m=manifest(); m.elements[0].rendererKey='pump_v2';
+  const p=makePlan(m,existing(),{allowNewVersion:true});
+  assert.match(p.issues[0],/Unsupported historical renderer/);
+});
+test('different render type cannot be overwritten', () => {
+  const db=existing(); db.elements[0].RENDER_TYPE='IMAGE';
+  const p=makePlan(manifest(),db);
+  assert.equal(p.plan[0].action,'CONFLICT');
+});
+test('unknown category blocks a new element', () => {
+  const db=state(); db.categories=[];
+  const p=makePlan(manifest(),db);
+  assert.equal(p.plan[0].action,'CONFLICT');
+});
+test('renderer key used by another element conflicts', () => {
+  const db=existing(); db.elements[0].CODE='OTHER_PUMP';
+  db.versions[0].CODE='OTHER_PUMP';
+  const p=makePlan(manifest(),db);
+  assert.equal(p.plan[0].action,'CONFLICT');
+});
+<<< END FILE
+
+
+15. КОНТРОЛЬНИЙ ЧЕКЛІСТ ORACLE / DEPLOYMENT
+-----------------------------------------
+
+У тестовій БД (не production) перевірити:
+
+[ ] Етап 1 встановлено; GRAPH_LIBRARY_PKG і тригери VALID.
+[ ] В manifest перенесено всі поточні програмні компоненти.
+[ ] У graphicRegistry є кожний rendererKey, включно з історичними.
+[ ] Усі legacy type зіставлення відповідають старим схемам.
+[ ] DRY RUN не створює записів.
+[ ] APPLY створює GRAPH_ELEMENT та GRAPH_ELEMENT_VERSION.
+[ ] Повторний APPLY не дублює та не перезаписує записи.
+[ ] Адмін змінює name/category/scope: повторний запуск зберігає їх.
+[ ] ARCHIVED не відновлюється.
+[ ] Новий компонент без scope лишається DRAFT.
+[ ] Новий компонент із явним scope + publish-new стає ACTIVE/PUBLISHED.
+[ ] Новий rendererKey створює чернетку, v1 не редагується.
+[ ] Після ручної публікації v1 RETIRED, v2 PUBLISHED.
+[ ] При помилці FK у будь-якій операції apply усі зміни rollback.
+[ ] Два конкурентні apply не створюють дублікати.
+[ ] Старі snapshots відкриваються без змін.
+[ ] SVG/PDF export підтримує всі опубліковані ключі.
+
+Важливо: автоматичні тести секції 14 перевіряють валідацію та план.
+Реальне підключення Oracle, блокування, PL/SQL та імпорти ваших
+React-компонентів потребують інтеграційної перевірки у вашому проєкті.
+
+Після завершення етапу 2 ви матимете керований довідник Oracle та
+реєстр React/Konva компонентів, синхронізовані стабільними ключами.
+
+ЕТАП 3 (наступний): API отримує GRAPH_CATALOG_V з перевіркою scope,
+frontend useGraphicLibraryStore завантажує доступні елементи, а
+панель інструментів і canvasController переходять від статичного
+довідника на DB-каталог з rendererKey. Не реалізовується цим пакетом.
+
+КІНЕЦЬ ПАКЕТА

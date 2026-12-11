@@ -1,0 +1,1655 @@
+АЛЬБОМ СХЕМ — ЕТАП 4
+Зображення бібліотеки, BLOB, обране, snapshot та індексація
+Oracle 21c / Express / Next.js / React Konva / Zustand / MUI
+JavaScript (.js/.jsx/.cjs), SQL, PL/SQL
+
+================================================================
+1. АРХІТЕКТУРА. ЩО НЕ ПОТРІБНО ЗМІНЮВАТИ
+================================================================
+Продовження graphic_library_oracle21_package.txt (етап 1),
+graphic_library_stage2_registration_package.txt (етап 2),
+graphic_library_stage3_api_catalog_package.txt (етап 3),
+image_catalog_dialog_package.txt та image_nodes_svg_pdf_export_package.txt.
+
+Етап 3 залишаємо: програмні компоненти у registry, окремий каталог.
+Етап 4: одна кнопка ImageOutlined -> click на схемі -> MUI Dialog
+-> пошук/картки/прев'ю/обране -> insertGraphic(item, point).
+Використовуємо вже запропоновані ImageToolButton, useImageInsertion,
+ImageCatalogDialog, ImageElement та worldCoordinate. Не дублюємо UX.
+У цьому пакеті — адаптація цих модулів до єдиного каталогу Oracle.
+
+Не треба поміщати BLOB у DOC_OBJECT, DOC_OBJECT_ATTRIBUTE, snapshot.
+Один FILE_ASSETS може використовуватися на багатьох схемах.
+Один GRAPH_ELEMENT_VERSION може використовувати той самий файл,
+але відрізнятися шаблонними анкорами, defaultWidth, defaultHeight.
+
+GRAPH_ELEMENT (логічний елемент, IMAGE)
+  -> GRAPH_ELEMENT_VERSION (конкретна незмінна версія)
+    -> GRAPH_ELEMENT_ASSET (RENDER / THUMBNAIL / ORIGINAL)
+      -> FILE_ASSETS (BLOB)
+
+DOC_OBJECT (екземпляр на схемі)
+  -> graph_element_version_id -> GRAPH_ELEMENT_VERSION
+  -> DOC_OBJECT_ATTRIBUTE (геометрія екземпляра, стиль, metadata)
+  -> DOC_OBJECT_LINK (зв'язки з іншими DOC_OBJECT, наприклад анкорами).
+GRAPH_USER_FAVORITE -> user_id, element_id (НЕ version_id).
+
+Ключові рішення:
+- type 'imported-graphic' та catalogElementId, assetId залишаються
+  для сумісності з ImageElement/експортом.
+- Додаємо graphElementVersionId, graphElementCode, graphElementVersionNumber.
+- catalogElementId == GRAPH_ELEMENT.ID; assetId == RENDER.asset_id.
+- RENDER asset_id у snapshot — допоміжне поле для існуючого renderer.
+  Авторитетне джерело — зафіксована version -> RENDER у БД.
+- Координати x,y — центр зображення, як у попередньому пакеті.
+- Анкори зберігаються окремо в state. Шаблонні anchors JSON етапу 2
+  використовує x,y в 0..1, image anchors state — u,v в 0..1.
+  При вставці генеруємо нові anchor UUID; при restore — старі UUID.
+- Favorites не пишемо в snapshot і не прив'язуємо до версії схеми.
+- Не підтягуємо останню PUBLISHED версію при restore.
+  Редактор/reader читає старий RENDER через права на версію документа.
+
+Важливі припущення: реальних DDL FILE_ASSETS, DOC_OBJECT,
+DOC_OBJECT_ATTRIBUTE, DOC_OBJECT_LINK і JS репозиторію не надано.
+Використані точні назви GRAPH_* з етапу 1; SQL для DOC_* та FILE_ASSETS
+нижче має ЯВНО позначену карту колонок для адаптації.
+Не створюйте ці таблиці вдруге. Не запускайте приклади DML
+на production до узгодження колонок і тесту.
+
+================================================================
+2. API КОНТРАКТИ ТА ПРАВА
+================================================================
+GET /api/schemes/:schemeId/image-catalog?afterId=0&limit=100
+GET /api/schemes/:schemeId/graphic-versions/:versionId/preview?role=RENDER
+GET /api/schemes/:schemeId/graphic-versions/:versionId/preview?role=THUMBNAIL
+PUT /api/schemes/:schemeId/graphic-favorites/:elementId
+DELETE /api/schemes/:schemeId/graphic-favorites/:elementId
+
+Доступ — editor на конкретну схему + GRAPH_ELEMENT_SCOPE.
+Для restricted department використовуємо resolveEditContext етапу 3.
+Preview діє тільки для ACTIVE/PUBLISHED; роль THUMBNAIL може fallback
+до RENDER. Не видаємо ORIGINAL автоматично (там PDF/VSDX).
+Для favorites PUT перевіряємо доступність, DELETE — лише user_id
+поточного користувача та element_id (дозволено прибрати застаріле).
+
+Окремо для збережених схем:
+GET /api/schemes/:schemeId/versions/:docVersionId/graphic-versions/:versionId/render
+Доступ — право перегляду САМЕ doc_version_id цього schemeId, плюс
+фактичне використання графічної версії у його серверному snapshot.
+Reader не отримує весь каталог. Може відобразити існуючу схему
+навіть якщо каталог елемента вже ARCHIVED. Для draft і history
+обов'язкова перевірка доступу до саме цього статусу/версії.
+Не приймати тільки assetId без контексту; не надавати BLOB за hash.
+Якщо DOC_OBJECT є і для всіх draft/stable/history — EXISTS можна
+зробити по DOC_OBJECT. Якщо індексація тільки STABLE, перевірте
+серверний snapshot для draft/history. Не довіряйте req.body snapshot.
+
+Приклад відповіді image-catalog:
+{
+ "items":[{"id":42,"title":"Фільтр","versionId":90,"versionNumber":1,
+  "code":"FILTER_IMAGE","assetId":123,"thumbnailAssetId":124,
+  "width":120,"height":60,"defaultWidth":120,"defaultHeight":60,
+  "categoryId":7,"categoryName":"Зображення","mimeType":"image/png",
+  "templateAnchors":[{"id":"left","u":0,"v":0.5,"label":"Вхід"}],
+  "isFavorite":true,"keywords":"фільтр"}],
+ "nextAfterId":null
+}
+width,height — логічний розмір/співвідношення, не обов'язково pixels
+оригіналу. У ручному завантаженні задаємо defaultHeight так, щоб
+співвідношення зображення збереглося. Якщо потрібні naturalWidth/
+Height, беріть з metadata FILE_ASSETS або decode image.
+
+================================================================
+3. BACKEND. REPOSITORY (новий файл)
+================================================================
+>>> FILE api/src/modules/graphic-library/imageCatalog.repository.cjs
+const oracledb = require('oracledb');
+const {CatalogError} = require('./catalog.errors.cjs');
+const out = {outFormat:oracledb.OUT_FORMAT_OBJECT};
+
+const scope = `
+ EXISTS (
+   SELECT 1 FROM graph_element_scope s
+   WHERE s.element_id=c.element_id
+     AND (s.department_id IS NULL OR
+          (s.department_id=:departmentId AND :restrictedDepartmentAllowed=1))
+     AND (s.scheme_type_id IS NULL OR s.scheme_type_id=:schemeTypeId)
+ )
+`;
+function binds(ctx) {
+  return {departmentId:ctx.departmentId,schemeTypeId:ctx.schemeTypeId,
+    restrictedDepartmentAllowed:ctx.restrictedDepartmentAllowed?1:0};
+}
+function mapImage(r) {
+  const raw = JSON.parse(r.ANCHORS_JSON);
+  if (!Array.isArray(raw)) throw new Error('Invalid image anchors');
+  const ids = new Set();
+  const templateAnchors = raw.map(a=>{
+    if (!a || typeof a.id!=='string' || ids.has(a.id) ||
+        ![a.x,a.y].every(n=>Number.isFinite(n)&&n>=0&&n<=1)) {
+      throw new Error('Invalid image anchor');
+    }
+    ids.add(a.id);
+    return {id:a.id,u:a.x,v:a.y,label:a.label??''};
+  });
+  return {id:r.ELEMENT_ID,title:r.NAME,code:r.CODE,versionId:r.VERSION_ID,
+    versionNumber:r.VERSION_NUMBER,assetId:r.RENDER_ASSET_ID,
+    thumbnailAssetId:r.THUMBNAIL_ASSET_ID,
+    width:r.DEFAULT_WIDTH,height:r.DEFAULT_HEIGHT,
+    defaultWidth:r.DEFAULT_WIDTH,defaultHeight:r.DEFAULT_HEIGHT,
+    categoryId:r.CATEGORY_ID,categoryName:r.CATEGORY_NAME,
+    keywords:r.SEARCH_KEYWORDS,templateAnchors,isFavorite:r.IS_FAVORITE===1};
+}
+async function listImages(conn,ctx,{afterId,limit}) {
+  const rs = await conn.execute(`
+    SELECT c.element_id,c.name,c.code,c.version_id,c.version_number,
+      c.render_asset_id,c.thumbnail_asset_id,c.default_width,c.default_height,
+      c.category_id,cat.name category_name,c.search_keywords,v.anchors_json,
+      CASE WHEN f.element_id IS NULL THEN 0 ELSE 1 END is_favorite
+    FROM graph_catalog_v c
+    JOIN graph_element_version v ON v.id=c.version_id
+    JOIN graph_category cat ON cat.id=c.category_id
+    LEFT JOIN graph_user_favorite f
+      ON f.element_id=c.element_id AND f.user_id=:userId
+    WHERE c.render_type='IMAGE' AND c.object_type='NODE'
+      AND c.render_asset_id IS NOT NULL
+      AND c.element_id>:afterId AND ${scope}
+    ORDER BY c.element_id FETCH NEXT :n ROWS ONLY
+  `,{...binds(ctx),userId:ctx.userId,afterId,n:limit+1},
+  {...out,fetchInfo:{ANCHORS_JSON:{type:oracledb.STRING}}});
+  const rows=rs.rows.slice(0,limit);
+  return {items:rows.map(mapImage),nextAfterId:rs.rows.length>limit
+    ?rows[rows.length-1].ELEMENT_ID:null};
+}
+async function currentImage(conn,ctx,versionId) {
+  const rs=await conn.execute(`
+    SELECT c.element_id,c.code,c.version_number,c.render_asset_id,
+           c.thumbnail_asset_id
+    FROM graph_catalog_v c
+    WHERE c.version_id=:versionId AND c.render_type='IMAGE'
+      AND c.object_type='NODE' AND c.render_asset_id IS NOT NULL
+      AND ${scope}
+  `,{...binds(ctx),versionId},out);
+  return rs.rows[0]??null;
+}
+async function savedRenderAsset(conn,versionId) {
+  const rs=await conn.execute(`
+    SELECT a.asset_id
+    FROM graph_element_asset a
+    JOIN graph_element_version v ON v.id=a.element_version_id
+    JOIN graph_element e ON e.id=v.element_id
+    WHERE v.id=:versionId AND v.status IN ('PUBLISHED','RETIRED')
+      AND e.render_type='IMAGE' AND e.object_type='NODE'
+      AND a.asset_role='RENDER'
+  `,{versionId},out);
+  return rs.rows[0]?.ASSET_ID??null;
+}
+// FILE_ASSETS: АДАПТУЙТЕ ТІЛЬКИ НАЗВИ BLOB та MIME колонок.
+async function readAsset(conn,assetId) {
+  const rs=await conn.execute(`
+    SELECT mime_type, DBMS_LOB.GETLENGTH(file_blob) byte_length, file_blob
+    FROM file_assets WHERE id=:assetId
+      AND DBMS_LOB.GETLENGTH(file_blob) <= 10485760
+  `,{assetId},{...out,fetchInfo:{FILE_BLOB:{type:oracledb.BUFFER}}});
+  const row=rs.rows[0];
+  if(!row) throw new CatalogError(404,'ASSET_NOT_FOUND','Ресурс недоступний');
+  const mime=row.MIME_TYPE;
+  if(!['image/png','image/jpeg'].includes(mime) || !Buffer.isBuffer(row.FILE_BLOB))
+    throw new CatalogError(415,'UNSAFE_RENDER','Непідтримуваний формат');
+  // Початкова реалізація: лише безпечні, попередньо декодовані PNG/JPEG.
+  return {mime,bytes:row.FILE_BLOB};
+}
+async function canFavorite(conn,ctx,elementId) {
+  const rs=await conn.execute(`
+    SELECT c.element_id FROM graph_catalog_v c
+    WHERE c.element_id=:elementId AND ${scope}
+  `,{...binds(ctx),elementId},out);
+  return Boolean(rs.rows[0]);
+}
+async function putFavorite(conn,ctx,elementId) {
+  if(!await canFavorite(conn,ctx,elementId))
+    throw new CatalogError(404,'ELEMENT_NOT_FOUND','Елемент недоступний');
+  try {
+    await conn.execute(`
+      MERGE INTO graph_user_favorite f
+      USING (SELECT :userId user_id,:elementId element_id FROM dual) s
+      ON (f.user_id=s.user_id AND f.element_id=s.element_id)
+      WHEN NOT MATCHED THEN INSERT (user_id,element_id,sort_order)
+      VALUES(s.user_id,s.element_id,100)
+    `,{userId:ctx.userId,elementId});
+  } catch(err) {
+    if(err.errorNum!==1) throw err;
+    const rs=await conn.execute(`
+      SELECT 1 FROM graph_user_favorite WHERE user_id=:userId AND element_id=:elementId
+    `,{userId:ctx.userId,elementId});
+    if(!rs.rows.length) throw err;
+  }
+}
+async function deleteFavorite(conn,ctx,elementId) {
+  await conn.execute(`DELETE FROM graph_user_favorite
+    WHERE user_id=:userId AND element_id=:elementId`,
+    {userId:ctx.userId,elementId});
+}
+module.exports={listImages,currentImage,savedRenderAsset,readAsset,
+  putFavorite,deleteFavorite,mapImage};
+<<< END FILE
+
+Примітка: PNG/JPEG RENDER навіть якщо ORIGINAL PDF, GIF, VSDX, SVG.
+На першому етапі SVG перетворюємо на PNG (безпечніший і простіший
+варіант). Для векторного SVG export з раніше підготовленого пакета
+можна після впровадження санітизації окремо дозволити image/svg+xml.
+Ніколи не вставляйте raw SVG із файлу через innerHTML.
+GIF — статичний кадр, PDF — обрана сторінка, VSDX — обрана фігура.
+Не обіцяємо відтворення всього PDF/VSDX на canvas.
+API видає не більше 10 MiB, manual ingest має той же ліміт.
+Для великих файлів — stream LOB через pipeline, connection до кінця
+stream, max size/rate limits; не закривати connection перед читанням.
+
+================================================================
+4. BACKEND SERVICE + ROUTE
+================================================================
+Використовуємо stage3 makeCatalogAccess, integer, CatalogError.
+withConnection — з етапу 3. withTransaction — ваш DBManager;
+важливо commit/rollback тільки після завершення callback.
+readStoredSnapshotForViewer(conn,user,schemeId,docVersionId) —
+адаптер на ваш наявний сервіс відкриття схеми: перевіряє FK документа,
+reader/editor та статус версії, повертає реально збережений snapshot.
+Не робіть mirror прав у query від frontend.
+
+>>> FILE api/src/modules/graphic-library/imageCatalog.routes.cjs
+const express=require('express');
+const {integer,CatalogError}=require('./catalog.errors.cjs');
+const repo=require('./imageCatalog.repository.cjs');
+
+function containsImageVersion(snapshot,versionId) {
+  const raw=snapshot.nodes;
+  const nodes=Array.isArray(raw)?raw:Object.values(raw??{});
+  return nodes.some(n=>n.type==='imported-graphic' &&
+    n.graphElementVersionId===versionId);
+}
+
+function makeImageCatalogRouter({authMiddleware,withConnection,withTransaction,
+  resolveEditContext,readStoredSnapshotForViewer}) {
+  const router=express.Router();
+  const route=fn=>async(req,res,next)=>{
+    res.set('Cache-Control','private, no-store');
+    try {await fn(req,res);}
+    catch(err) {
+      if(err instanceof CatalogError)
+        return res.status(err.status).json({code:err.code,message:err.message});
+      next(err);
+    }
+  };
+  const ids=req=>({schemeId:integer(req.params.schemeId,'schemeId'),
+    versionId:integer(req.params.versionId,'versionId')});
+  const send=(res,file)=>res.set({
+    'Content-Type':file.mime,'X-Content-Type-Options':'nosniff',
+    'Content-Disposition':'inline','Content-Length':String(file.bytes.length)
+  }).send(file.bytes);
+  const unavailable=()=>new CatalogError(404,'IMAGE_NOT_FOUND','Зображення недоступне');
+
+  router.get('/:schemeId/image-catalog',authMiddleware,route(async(req,res)=>{
+    const schemeId=integer(req.params.schemeId,'schemeId');
+    const afterId=integer(req.query.afterId??0,'afterId',0);
+    const limit=integer(req.query.limit??100,'limit',1,100);
+    const result=await withConnection(async conn=>{
+      const ctx=await resolveEditContext(conn,req.user,schemeId);
+      return repo.listImages(conn,ctx,{afterId,limit});
+    });
+    res.json(result);
+  }));
+
+  router.get('/:schemeId/graphic-versions/:versionId/preview',authMiddleware,
+    route(async(req,res)=>{
+      const {schemeId,versionId}=ids(req);
+      const role=req.query.role??'RENDER';
+      if(!['RENDER','THUMBNAIL'].includes(role))
+        throw new CatalogError(400,'INVALID_ROLE','Некоректна роль ресурсу');
+      const file=await withConnection(async conn=>{
+        const ctx=await resolveEditContext(conn,req.user,schemeId);
+        const row=await repo.currentImage(conn,ctx,versionId);
+        if(!row) throw unavailable();
+        const assetId=role==='THUMBNAIL'
+          ?row.THUMBNAIL_ASSET_ID??row.RENDER_ASSET_ID:row.RENDER_ASSET_ID;
+        return repo.readAsset(conn,assetId);
+      });
+      send(res,file);
+    }));
+
+  router.get('/:schemeId/versions/:docVersionId/graphic-versions/:versionId/render',
+    authMiddleware,route(async(req,res)=>{
+      const {schemeId,versionId}=ids(req);
+      const docVersionId=integer(req.params.docVersionId,'docVersionId');
+      const file=await withConnection(async conn=>{
+        const snapshot=await readStoredSnapshotForViewer(conn,req.user,schemeId,docVersionId);
+        if(!snapshot || !containsImageVersion(snapshot,versionId)) throw unavailable();
+        const assetId=await repo.savedRenderAsset(conn,versionId);
+        if(!assetId) throw unavailable();
+        return repo.readAsset(conn,assetId);
+      });
+      send(res,file);
+    }));
+
+  for(const method of ['put','delete']) {
+    router[method]('/:schemeId/graphic-favorites/:elementId',authMiddleware,
+      route(async(req,res)=>{
+        const schemeId=integer(req.params.schemeId,'schemeId');
+        const elementId=integer(req.params.elementId,'elementId');
+        await withTransaction(async conn=>{
+          const ctx=await resolveEditContext(conn,req.user,schemeId);
+          if(method==='put') await repo.putFavorite(conn,ctx,elementId);
+          else await repo.deleteFavorite(conn,ctx,elementId);
+        });
+        res.status(204).end();
+      }));
+  }
+  return router;
+}
+module.exports={makeImageCatalogRouter,containsImageVersion};
+<<< END FILE
+
+Підключення в existing app.js:
+const {makeImageCatalogRouter}=require('./modules/graphic-library/imageCatalog.routes.cjs');
+app.use('/api/schemes',makeImageCatalogRouter({
+  authMiddleware,withConnection,withTransaction,resolveEditContext,
+  readStoredSnapshotForViewer
+}));
+
+Для багатосторінкової схеми containsImageVersion потрібно перевіряти
+по snapshot всіх аркушів docVersionId. Якщо у вас page JSON окремі,
+адаптер може повертати об'єднаний nodes або використати SQL EXISTS.
+Для великих snapshot замість парсингу на кожну мініатюру можна
+підтримати окремий індекс version usage для всіх статусів.
+При авторизації schemeId не є docVersionId.
+Не передавайте токени в src/query. Застосуйте rate limiter до BLOB.
+Рекомендовано 6-8 паралельних завантажень на браузер, сторінки по 12.
+
+================================================================
+5. FRONTEND API. АДАПТАЦІЯ ІСНУЮЧОГО DIALOG
+================================================================
+У попередньому image_catalog_dialog_package уже є ImageCatalogDialog,
+useImageInsertion, useGraphicPreview. Замінимо лише createGraphicsApi
+(контракт catalog/asset). Тепер asset запит завжди має versionId,
+а для старого збереженого node — docVersionId схеми.
+
+>>> FILE frontend/src/entities/graphic-element/api/imageCatalogApi.js
+export function createImageCatalogApi({
+  base='/api',schemeId,authenticatedFetch
+}) {
+  const root=base+'/schemes/'+encodeURIComponent(schemeId);
+  async function request(url,options={}) {
+    // authenticatedFetch має повертати raw Response, не JSON.
+    const res=await authenticatedFetch(url,{cache:'no-store',...options});
+    if(!res.ok) {
+      const err=new Error('Помилка доступу до бібліотеки ('+res.status+')');
+      err.status=res.status;throw err;
+    }
+    return res;
+  }
+  return {
+    async catalog(signal) {
+      let cursor=0;const items=[];
+      for(let i=0;i<100;i++) {
+        const res=await request(root+'/image-catalog?afterId='+cursor+'&limit=100',{signal});
+        const data=await res.json();
+        if(!Array.isArray(data.items)) throw new Error('Некоректний каталог');
+        items.push(...data.items);
+        if(data.nextAfterId===null) return items;
+        if(!Number.isSafeInteger(data.nextAfterId)||data.nextAfterId<=cursor)
+          throw new Error('Некоректна пагінація');
+        cursor=data.nextAfterId;
+      }
+      throw new Error('Каталог завеликий');
+    },
+    async preview(versionId,role='RENDER',signal) {
+      return (await request(root+'/graphic-versions/'+versionId+
+        '/preview?role='+encodeURIComponent(role),{signal})).blob();
+    },
+    async savedRender(docVersionId,versionId,signal) {
+      return (await request(root+'/versions/'+docVersionId+
+        '/graphic-versions/'+versionId+'/render',{signal})).blob();
+    },
+    async favorite(elementId,enabled,signal) {
+      await request(root+'/graphic-favorites/'+elementId,{
+        method:enabled?'PUT':'DELETE',signal
+      });
+    }
+  };
+}
+<<< END FILE
+
+authenticatedFetch приклад (якщо customfetch повертає JSON):
+const authenticatedFetch=async(url,options={})=>{
+  const token=await authService.getAccessToken();
+  if(!token) throw new Error('Потрібна авторизація');
+  const headers=new Headers(options.headers);
+  headers.set('Authorization','Bearer '+token);
+  return fetch(url,{...options,headers});
+};
+Функція має бути стабільна та мемоізована. Використовуйте свій auth.
+Не використовуйте JSON-клієнт для BLOB (це одна з причин проблем
+з preview/proxy при переході на БД).
+
+У EditorCanvas:
+const imageApi=useMemo(()=>createImageCatalogApi({
+  schemeId,authenticatedFetch
+}),[schemeId,authenticatedFetch]);
+
+Заміни в ImageCatalogDialog:
+  - api.catalog(signal) повертає items вже у форматі item.id/title/assetId.
+  - великий preview: api.preview(selected.versionId,'RENDER',signal)
+  - картка: api.preview(item.versionId,'THUMBNAIL',signal)
+  - НЕ api.asset(item.assetId) без versionId.
+  - залежності useEffect: imageApi, versionId, роль.
+  - Після зміни схеми скинути вибір і закрити Dialog.
+  - Фільтрувати isFavorite локально, назва/keywords/categoryName.
+
+Приклад нового UI control у наявному Dialog:
+>>> FILE frontend/src/features/canvas/insert-image/ui/FavoriteImageButton.jsx
+'use client';
+import {useState} from 'react';
+import {IconButton,Tooltip} from '@mui/material';
+import Star from '@mui/icons-material/Star';
+import StarBorder from '@mui/icons-material/StarBorder';
+
+export function FavoriteImageButton({item,api,onChanged,onError}) {
+  const [pending,setPending]=useState(false);
+  return <Tooltip title={item.isFavorite?'Видалити з обраного':'Додати в обране'}>
+    <span><IconButton size="small" disabled={pending}
+      aria-label={item.isFavorite?'Видалити з обраного':'Додати в обране'}
+      aria-pressed={item.isFavorite}
+      onClick={async e=>{
+        e.stopPropagation();setPending(true);
+        try {
+          await api.favorite(item.id,!item.isFavorite);
+          onChanged(item.id,!item.isFavorite);
+        } catch(err) {onError?.(err.message);}
+        finally {setPending(false);}
+      }}>
+      {item.isFavorite?<Star color="warning"/>:<StarBorder/>}
+    </IconButton></span>
+  </Tooltip>;
+}
+<<< END FILE
+Розміщуйте цю кнопку поряд із clickable card, не всередині
+іншого HTML button (наприклад MUI CardActionArea).
+У Dialog:
+const [favoritesOnly,setFavoritesOnly]=useState(false);
+const visible=items.filter(item=>(!favoritesOnly||item.isFavorite)&&
+  [item.title,item.code,item.keywords].filter(Boolean).join(' ')
+    .toLocaleLowerCase('uk').includes(search.trim().toLocaleLowerCase('uk')));
+<Checkbox checked={favoritesOnly} onChange={e=>setFavoritesOnly(e.target.checked)}/>
+<FavoriteImageButton item={item} api={imageApi}
+  onChanged={(id,value)=>setItems(prev=>prev.map(i=>i.id===id
+    ?{...i,isFavorite:value}:i))}
+  onError={setError}/>
+При зміні search/favoritesOnly скинути page=0. При зміні схеми
+монтувати Dialog key={schemeKey}, щоб старий async state не потрапив
+в іншу схему. При відкритті завантажувати актуальний каталог.
+Favorites для програмних node: додати LEFT JOIN graph_user_favorite
+до LIST_SQL етапу 3, bind userId, віддати isFavorite; кнопка аналогічна
+через api.favorite(item.elementId,...). Endpoint вже універсальний.
+
+================================================================
+6. INSERT GRAPHIC: ТОЧКОВА ЗМІНА USECANVASSTORE
+================================================================
+Попередня модель nodes: imported-graphic, catalogElementId, assetId.
+Анкори — окремі objects із parentId і positionKind='image-uv'.
+Зберігаємо цю структуру. Нижче factory замість старої insertGraphicAction.
+Застосуйте існуючий undo/redo wrapper і guard edit lock.
+x,y — центр, width,height — дійсний розмір (не повторно множити
+на sizePercent). У прикладі rotation градуси, mirrorX/Y boolean.
+Якщо renderer використовує scaleX/scaleY зі знаком, один раз
+зробіть адаптер, не зберігайте дві незалежні системи масштабування.
+
+>>> FILE frontend/src/entities/graphic-element/lib/imageNodeSnapshot.js
+const imageType='imported-graphic';
+const pos=v=>typeof v==='number'&&Number.isFinite(v);
+const id=v=>typeof v==='string'&&v.length>0;
+const dbId=v=>Number.isSafeInteger(v)&&v>0;
+function expect(ok,msg) {if(!ok) throw new Error(msg);}
+function number(v,name,minimum=-Infinity) {
+  expect(pos(v)&&v>=minimum,'Invalid '+name);return v;
+}
+function boolean(v,name) {
+  expect(typeof v==='boolean','Invalid '+name);return v;
+}
+export function asArray(value) {
+  if(Array.isArray(value)) return value;
+  if(value && typeof value==='object') return Object.values(value);
+  throw new Error('Invalid collection');
+}
+export function isImageNode(node) {return node?.type===imageType;}
+
+export function serializeImageNode(node) {
+  expect(isImageNode(node)&&id(node.id),'Invalid image node');
+  expect(dbId(node.catalogElementId)&&dbId(node.assetId)&&
+    dbId(node.graphElementVersionId)&&dbId(node.graphElementVersionNumber),
+    'Missing pinned image version');
+  expect(typeof node.graphElementCode==='string'&&
+    /^[A-Z0-9_]+$/.test(node.graphElementCode),'Invalid image code');
+  // Лише serializable поля. Немає image, objectUrl, blob, base64, ref.
+  return {
+    id:node.id,type:imageType,
+    catalogElementId:node.catalogElementId,
+    assetId:node.assetId,
+    graphElementVersionId:node.graphElementVersionId,
+    graphElementCode:node.graphElementCode,
+    graphElementVersionNumber:node.graphElementVersionNumber,
+    x:number(node.x,'x'),y:number(node.y,'y'),
+    width:number(node.width,'width',0.001),
+    height:number(node.height,'height',0.001),
+    rotation:number(node.rotation??0,'rotation'),
+    mirrorX:boolean(node.mirrorX??false,'mirrorX'),
+    mirrorY:boolean(node.mirrorY??false,'mirrorY'),
+    sizePercent:number(node.sizePercent??100,'sizePercent',0.001),
+    name:String(node.name??''),
+    equipmentId:node.equipmentId??null
+  };
+}
+export function serializeImageAnchor(anchor) {
+  expect(id(anchor.id)&&id(anchor.parentId)&&
+    anchor.positionKind==='image-uv','Invalid image anchor');
+  expect(pos(anchor.u)&&anchor.u>=0&&anchor.u<=1&&
+    pos(anchor.v)&&anchor.v>=0&&anchor.v<=1,'Invalid UV');
+  return {id:anchor.id,parentId:anchor.parentId,
+    positionKind:'image-uv',u:anchor.u,v:anchor.v,label:String(anchor.label??'')};
+}
+export function createImageInstance(item,point,makeId=()=>crypto.randomUUID()) {
+  const node=serializeImageNode({
+    id:makeId(),type:imageType,catalogElementId:item.id,assetId:item.assetId,
+    graphElementVersionId:item.versionId,graphElementCode:item.code,
+    graphElementVersionNumber:item.versionNumber,
+    x:point.x,y:point.y,width:item.defaultWidth,height:item.defaultHeight,
+    rotation:0,mirrorX:false,mirrorY:false,sizePercent:100,
+    name:item.title,equipmentId:null
+  });
+  const anchors=(item.templateAnchors??[]).map(a=>serializeImageAnchor({
+    id:makeId(),parentId:node.id,positionKind:'image-uv',u:a.u,v:a.v,label:a.label
+  }));
+  return {node,anchors};
+}
+
+// Витягуємо тільки image nodes та їх анкори з повного store/snapshot.
+export function prepareImageSnapshot(state) {
+  const nodes=asArray(state.nodes).filter(isImageNode).map(serializeImageNode);
+  const ids=new Set(nodes.map(n=>n.id));
+  expect(ids.size===nodes.length,'Duplicate image node');
+  const anchors=asArray(state.anchors??[]).filter(a=>ids.has(a.parentId))
+    .map(serializeImageAnchor);
+  expect(new Set(anchors.map(a=>a.id)).size===anchors.length,'Duplicate image anchor');
+  return {nodes,anchors};
+}
+export function restoreImageSnapshot(snapshot) {
+  // Тут не завантажуємо BLOB і НЕ генеруємо нові ID.
+  // Ті самі anchors IDs потрібні для connector endpoints.
+  return prepareImageSnapshot(snapshot);
+}
+<<< END FILE
+
+Важливо: це whitelist саме image полів. Якщо у вас додаткові поля
+infoCard, label styles, zIndex, opacity, parameters, custom size,
+підключіть ваш існуючий common serializer (serializable whitelist)
+до serializeImageNode; перевірте тип equipmentId згідно з вашим DDL.
+Не скидайте чинні поля при save. Приклад не замінює інші serializers.
+
+useCanvasStore (масиви; якщо keyed object, використати spread по id):
+import {createImageInstance} from '.../imageNodeSnapshot';
+insertGraphic:(item,point)=>{
+  const {node,anchors}=createImageInstance(item,point);
+  set(state=>({
+    nodes:[...state.nodes,node],
+    anchors:[...state.anchors,...anchors]
+  }));
+  return node.id;
+},
+
+Якщо useCanvasStore.anchors у вас відсутній, а anchors embedded
+у node, можна залишити embedded — адаптуйте prepareImageSnapshot
+і projector нижче. Не зберігайте дубль двох незалежних anchor lists.
+
+================================================================
+7. PREPARESNAPSHOT ТА RESTORESNAPSHOT
+================================================================
+Не змінюємо порядок і логіку інших типів (nodes, edges, ZVT, spec tables,
+branches, notes, free text, connectors, sheet). Додаємо лише підготовку
+image nodes до вашого наявного prepareSnapshot.
+
+canvasController.js — фрагмент:
+import {prepareImageSnapshot,restoreImageSnapshot,isImageNode}
+  from '@/entities/graphic-element/lib/imageNodeSnapshot';
+
+function prepareSnapshot() {
+  const state=useCanvasStore.getState();
+
+  // Ваш наявний builder; інші типи не змінюємо.
+  const base=prepareExistingSnapshot(state);
+  const images=prepareImageSnapshot(state);
+  const imageIds=new Set(images.nodes.map(n=>n.id));
+  const imageById=new Map(images.nodes.map(n=>[n.id,n]));
+  const baseById=new Map(base.nodes.map(n=>[n.id,n]));
+  const nodes=state.nodes.map(n=>imageById.get(n.id)??baseById.get(n.id));
+  if(nodes.some(n=>!n)) throw new Error('Missing serialized node');
+  return {
+    ...base,
+    // Приклад для масивів. Якщо base.nodes keyed, відновіть keyed shape.
+    nodes,
+    anchors:[...(base.anchors??[]).filter(a=>!imageIds.has(a.parentId)),
+      ...images.anchors]
+  };
+}
+
+Порядок nodes збережено за state.nodes, щоб не змінити z-index.
+Якщо ваші nodes keyed, застосуйте asArray(state.nodes) та поверніть
+Object.fromEntries(nodes.map(n=>[n.id,n])) замість масиву.
+Анкори не є самостійним видимим z-index layer; їх порядок зазвичай
+неважливий, якщо endpoints використовують UUID.
+
+Приклад JSON результату:
+{
+  "nodes":[
+    {"id":"n1","type":"imported-graphic","catalogElementId":42,
+     "assetId":123,"graphElementVersionId":90,
+     "graphElementCode":"FILTER_IMAGE","graphElementVersionNumber":1,
+     "x":240,"y":180,"width":120,"height":60,"rotation":90,
+     "sizePercent":100,"mirrorX":false,"mirrorY":false,
+     "name":"Фільтр","equipmentId":null}
+  ],
+  "anchors":[
+    {"id":"a1","parentId":"n1","positionKind":"image-uv",
+     "u":0,"v":0.5,"label":"Вхід"},
+    {"id":"a2","parentId":"n1","positionKind":"image-uv",
+     "u":1,"v":0.5,"label":"Вихід"}
+  ],
+  "edges":[{"id":"edge7","start":{"nodeId":"n1","anchorId":"a2"}}]
+}
+edges показано схематично: лишіть ваш фактичний формат.
+
+restoreSnapshot(snapshot) — лише інтеграційний фрагмент:
+function restoreSnapshot(snapshot) {
+  const images=restoreImageSnapshot(snapshot);
+  const imageIds=new Set(images.nodes.map(n=>n.id));
+  // Existing restore має підтримувати вставку image nodes до edges.
+  // Не запускаємо existingRestore окремо, якщо він уже робить set().
+  // Краще розділити на чисту prepareExistingRestore і один setState.
+  const base=prepareExistingRestore(snapshot); // ваш існуючий builder
+  const imageById=new Map(images.nodes.map(n=>[n.id,n]));
+  const baseById=new Map(base.nodes.map(n=>[n.id,n]));
+  const nodes=snapshot.nodes.map(n=>imageById.get(n.id)??baseById.get(n.id));
+  if(nodes.some(n=>!n)) throw new Error('Missing restored node');
+  useCanvasStore.setState({
+    ...base,
+    nodes,
+    anchors:[...(base.anchors??[]).filter(a=>!imageIds.has(a.parentId)),...images.anchors]
+  });
+  // Якщо existing code обчислює edge geometry на базі store,
+  // викликаємо його ПІСЛЯ встановлення nodes+anchors.
+  // useImageElement сам підвантажує BLOB після mount.
+}
+
+Якщо ваш existing restore має імперативний flow:
+  1. Очистити попередній canvas (наявний reset).
+  2. Відновити nodes всіх типів включно IMAGE.
+  3. Відновити anchors з тими ж id.
+  4. Відновити edges/connectors, zvt, інші типи.
+  5. Запустити завантаження image resources асинхронно.
+Ніколи не викликати insertGraphic під час restore: згенерує нові ID.
+
+Під час restore НЕ потрібно запитувати каталог.
+Збережені версії можуть бути RETIRED чи ARCHIVED.
+Завантажувати тільки RENDER тих зображень, які реально є на схемі.
+На помилці відображати рамку-placeholder та кнопку повтору.
+Не видаляти node чи його анкори через недоступний BLOB.
+
+================================================================
+8. BLOB НА ФРОНТІ. CACHE, RENDER, ПЕРЕХІД ПІСЛЯ SAVE
+================================================================
+На новому node до першого save: preview endpoint, editor scope.
+На вже збереженому node (версія присутня в серверному baseline
+поточного docVersionId): savedRender endpoint. Для нового node
+не можна використовувати savedRender навіть якщо docVersionId існує.
+Після успішного save оновіть baseline І docVersionId відповіддю API.
+Якщо збереження створило новий draft, старий docVersionId не підходить.
+
+Тримати baselineIds = Set(graphElementVersionId з серверного snapshot)
+окремо від Zustand snapshot. При відкритті doc version встановити
+новий контекст. Якщо версія вже використана у цьому snapshot,
+можна використовувати savedRender для всіх її видимих екземплярів;
+право вставки нових екземплярів все одно перевіряється при save.
+
+>>> FILE frontend/src/entities/graphic-element/lib/imageResourceCache.js
+// Cache instance створюється на сесію + docVersionId, НЕ глобально.
+// Зберігаємо decoded Image лише в пам'яті. Один запит на версію/роль.
+// До 100 зображень у cache; активні записи не видаляємо.
+export function createImageResourceCache(maxEntries=100) {
+  const entries=new Map();let disposed=false;
+  function trim() {
+    for(const [key,entry] of entries) {
+      if(entries.size<=maxEntries) break;
+      if(entry.refs===0 && entry.ready) entries.delete(key);
+    }
+  }
+  function acquire(key,load) {
+    if(disposed) throw new Error('Image cache disposed');
+    let entry=entries.get(key);
+    if(!entry) {
+      const abort=new AbortController();
+      entry={refs:0,abort,ready:false,promise:null};
+      entry.promise=Promise.resolve().then(()=>load(abort.signal)).then(async blob=>{
+        if(abort.signal.aborted) throw new Error('Aborted');
+        const url=URL.createObjectURL(blob);
+        try {
+          const img=new Image();
+          img.src=url;
+          await img.decode();
+          if(abort.signal.aborted) throw new Error('Aborted');
+          if(img.naturalWidth*img.naturalHeight>20000000)
+            throw new Error('Зображення завелике');
+          entry.ready=true;
+          return img;
+        } finally {URL.revokeObjectURL(url);}
+      }).catch(err=>{
+        if(entries.get(key)===entry) entries.delete(key);
+        throw err;
+      });
+      entries.set(key,entry);
+    }
+    entry.refs++;
+    let released=false;
+    return {promise:entry.promise,release(){
+      if(released) return;released=true;
+      entry.refs--;
+      if(entry.refs===0&&!entry.ready) {
+        entry.abort.abort();
+        if(entries.get(key)===entry) entries.delete(key);
+      }
+      trim();
+    }};
+  }
+  return {acquire,dispose(){
+    disposed=true;
+    for(const entry of entries.values()) entry.abort.abort();
+    entries.clear();
+  }};
+}
+<<< END FILE
+
+>>> FILE frontend/src/entities/graphic-element/lib/useCatalogImage.js
+'use client';
+import {useEffect,useState} from 'react';
+
+export function useCatalogImage({cache,api,versionId,docVersionId,
+  saved,role='RENDER',retry=0}) {
+  const key=JSON.stringify([saved?docVersionId:'preview',versionId,role,retry]);
+  const [state,setState]=useState({key:null,image:null,error:null});
+  useEffect(()=>{
+    let current=true;
+    const lease=cache.acquire(key,signal=>saved
+      ?api.savedRender(docVersionId,versionId,signal)
+      :api.preview(versionId,role,signal));
+    lease.promise.then(image=>{
+      if(current) setState({key,image,error:null});
+    },err=>{
+      if(current) setState({key,image:null,error:err.message});
+    });
+    return ()=>{current=false;lease.release();};
+  },[cache,api,versionId,docVersionId,saved,role,key]);
+  return state.key===key?state:{image:null,error:null};
+}
+<<< END FILE
+
+На рівні EditorLayout створюємо cache через useMemo по schemeKey /
+docVersionId / user session. Cleanup dispose при зміні та unmount.
+React StrictMode: не dispose назавжди cache, який той самий useMemo
+повторно використовує під час effect setup. Рекомендовано створювати
+cache у effect, зберігати у state, а дочірній ImageLayer монтувати
+лише коли cache актуальний. Приклад:
+const [resource,setResource]=useState(null);
+useEffect(()=>{
+  const cache=createImageResourceCache();
+  setResource({key:schemeKey,cache});
+  return ()=>cache.dispose();
+},[schemeKey]);
+if(resource?.key!==schemeKey) ...; // skeleton тільки image layer.
+schemeKey включає session + schemeId + docVersionId. Не кешувати між
+користувачами; при logout розмонтувати шар.
+
+ImageElement наявний renderer: замінити тільки load image.
+>>> FILE frontend/src/entities/graphic-element/ui/CatalogImageShape.jsx
+'use client';
+import {Group,Image as KImage,Rect,Text} from 'react-konva';
+import {useCatalogImage} from '../lib/useCatalogImage';
+
+// Якщо ваш existing Group уже має x/y/scale/rotation/handlers,
+// використовуйте лише внутрішню частину (KImage/Rect), не другу Group.
+export function CatalogImageShape({node,cache,api,docVersionId,saved,handlers={}}) {
+  const {image,error}=useCatalogImage({
+    cache,api,versionId:node.graphElementVersionId,docVersionId,saved
+  });
+  const {width,height}=node;
+  return <Group x={node.x} y={node.y} rotation={node.rotation??0}
+    scaleX={node.mirrorX?-1:1} scaleY={node.mirrorY?-1:1} {...handlers}>
+    {image?<KImage image={image} x={-width/2} y={-height/2}
+      width={width} height={height}/>:
+      <>
+        <Rect x={-width/2} y={-height/2} width={width} height={height}
+          fill="#f3f4f6" stroke={error?'#b45309':'#9ca3af'} dash={[4,3]}/>
+        <Text x={-width/2+3} y={-height/2+3} width={Math.max(1,width-6)}
+          text={error?'Ресурс недоступний':'Завантаження…'} fontSize={10}/>
+      </>}
+  </Group>;
+}
+<<< END FILE
+
+Підключити у NodeLayer гілку ДО stage3 registry resolver:
+if(node.type==='imported-graphic') return renderExistingImageNode(node);
+if(node.type==='catalogComponent') ... // stage3
+Не застосовуйте rendererKey до IMAGE. У GRAPH_ELEMENT_VERSION він NULL.
+Збережіть ваші drag/resize/contextmenu/Transformer refs.
+Координати анкорів:
+  localX=(u-0.5)*width; localY=(v-0.5)*height;
+  world = image Group transformed point (rotation/mirror).
+При zoom використати worldCoordinate вашого редактора.
+Експорт SVG/PDF: той самий imageApi.savedRender/preview, за versionId,
+перетворити в data URL тільки на час export. У snapshot не писати Base64.
+
+================================================================
+9. BACKEND SAVE: ВАЛІДАЦІЯ ТІЛЬКИ IMAGE REFERENCES
+================================================================
+Етап 3 catalogSaveGuard трактує graphElementVersionId як COMPONENT.
+Тому обов'язково розділити перевірку. Не просто пропустити всі IMAGE.
+Новий image або змінена reference: currentImage + scope.
+Існуючий node з ідентичним pinned reference: дозволено переміщати,
+редагувати його атрибути навіть якщо бібліотечна версія RETIRED.
+Довільний assetId із клієнта заборонено.
+Підміна IMAGE->COMPONENT або навпаки для існуючого catalog node
+відхиляється; для заміни створити новий node з новим id.
+Legacy image без graphElementVersionId: потрібна явна міграція
+зі старого catalogElementId/assetId до конкретної версії
+(див. розділ 14). Не прив'язувати latest автоматично.
+
+>>> FILE api/src/modules/graphic-library/imageSaveGuard.cjs
+const {CatalogError}=require('./catalog.errors.cjs');
+const isImage=n=>n?.type==='imported-graphic';
+const arr=v=>Array.isArray(v)?v:Object.values(v??{});
+const validDbId=v=>Number.isSafeInteger(v)&&v>0;
+function fail(msg,status=400) {
+  throw new CatalogError(status,'INVALID_IMAGE_REFERENCE',msg);
+}
+function ref(n) {
+  if(![n.catalogElementId,n.assetId,n.graphElementVersionId,
+    n.graphElementVersionNumber].every(validDbId) ||
+    typeof n.graphElementCode!=='string' ||
+    !/^[A-Z0-9_]+$/.test(n.graphElementCode)) fail('Неповна версія зображення');
+  return [n.catalogElementId,n.assetId,n.graphElementVersionId,
+    n.graphElementVersionNumber,n.graphElementCode];
+}
+function same(a,b) {return a.every((v,i)=>v===b[i]);}
+
+function partitionAndPlan(incomingNodes,baselineNodes) {
+  const incoming=arr(incomingNodes),before=arr(baselineNodes);
+  const previous=new Map(before.map(n=>[n.id,n]));
+  const seen=new Set(),pending=[];
+  for(const node of incoming) {
+    if(!node || typeof node.id!=='string' || !node.id || seen.has(node.id))
+      fail('Некоректний або повторний node.id');
+    seen.add(node.id);
+    const old=previous.get(node.id);
+    if(old && isImage(old)!==isImage(node)) fail('Не можна змінювати тип image node');
+    if(!isImage(node)) continue;
+    const next=ref(node);
+    if(old && isImage(old) && same(ref(old),next)) continue;
+    pending.push({node,ref:next});
+  }
+  return {pending,componentNodes:incoming.filter(n=>!isImage(n)),
+    componentBaseline:before.filter(n=>!isImage(n))};
+}
+
+async function validateImageReferences({connection,ctx,incomingNodes,
+  baselineNodes,currentImage,validateCatalogReferences,listAllowedVersions}) {
+  const plan=partitionAndPlan(incomingNodes,baselineNodes);
+  const checked=new Map();
+  for(const {node,ref:r} of plan.pending) {
+    const versionId=r[2];
+    if(!checked.has(versionId))
+      checked.set(versionId,await currentImage(connection,ctx,versionId));
+    const row=checked.get(versionId);
+    if(!row || row.ELEMENT_ID!==r[0] || row.RENDER_ASSET_ID!==r[1] ||
+      row.VERSION_NUMBER!==r[3] || row.CODE!==r[4])
+      fail('Зображення '+node.id+' недоступне або змінене',409);
+  }
+  // Застосувати stage3 guard лише до non-image nodes.
+  await validateCatalogReferences({connection,ctx,
+    incomingNodes:plan.componentNodes,baselineNodes:plan.componentBaseline,
+    listAllowedVersions});
+}
+module.exports={partitionAndPlan,validateImageReferences};
+<<< END FILE
+
+Заміна stage3 validation у вашій існуючій save transaction:
+const {validateImageReferences}=require('./imageSaveGuard.cjs');
+const {currentImage}=require('./imageCatalog.repository.cjs');
+const {validateCatalogReferences}=require('./catalogSaveGuard.cjs');
+const {listAllowedVersions}=require('./catalog.repository.cjs');
+
+await validateImageReferences({
+  connection,ctx,
+  incomingNodes:incomingSnapshot.nodes,
+  baselineNodes:databaseBaselineSnapshot.nodes,
+  currentImage,validateCatalogReferences,listAllowedVersions
+});
+
+Базовий snapshot беремо з БД після перевірки edit lock/revision,
+не з request. Якщо створюється draft зі stable — baseline stable
+серверної версії. Для багатьох аркушів перевіряти весь документ.
+Після guard перевірити anchors: унікальні id, parentId існує,
+u,v finite 0..1; edges/links не повинні посилатися на відсутні anchors.
+Перевірка image dimensions, типів, finite, limits, whitelist attributes
+на API — обов'язкова (не лише frontend). Нижче projector її доповнює.
+Для великої кількості різних версій замініть currentImage на SELECT
+IN batches по 500 як у stage3, поточний код не робить повторний
+запит для однакового versionId. Максимальний розмір snapshot/кількість
+nodes обмежує ваш існуючий middleware. При нового grant архівація
+може відбутися між перевіркою і commit; сувору серіалізацію з admin
+publish/archive можна виконувати в етапі 5 через спільний lock.
+
+================================================================
+10. DOC_OBJECT, DOC_OBJECT_ATTRIBUTE, DOC_OBJECT_LINK
+================================================================
+РЕКОМЕНДОВАНА МОДЕЛЬ:
+DOC_OBJECT:
+  id                  PK БД NUMBER
+  doc_version_id      конкретна версія схеми
+  page_id             аркуш, якщо у вас є
+  object_uid          UUID node.id у snapshot
+  object_type         NODE (для зображення) або ANCHOR
+  graph_element_version_id  тільки image NODE = 90
+  parent_id           опційний існуючий FK (якщо ієрархія через parent)
+DOC_OBJECT_ATTRIBUTE:
+  doc_object_id, attribute_code, value_json (CLOB JSON)
+DOC_OBJECT_LINK:
+  doc_version_id, source_object_id, target_object_id, link_type
+  (якщо є page_id/anchor columns — адаптувати до вашого DDL)
+
+Власне зображення — NODE, graph kind задаємо атрибутом RENDER_KIND.
+Не зберігайте BLOB в ATTRIBUTE. Не створюйте link на ID FILE_ASSETS
+у DOC_OBJECT_LINK, якщо він призначений тільки для DOC_OBJECT.
+Посилання на FILE_ASSETS вже є через GRAPH_ELEMENT_VERSION.
+Якщо ваша система вимагає DOC_ASSETS_REF для usages, додавайте
+додатковий запис з purpose='GRAPH_RENDER' і assetId, але не копію
+BLOB. Він не замінює graph_element_version_id.
+Видалення node прибирає лише екземпляр/refs, не library asset.
+
+Приклад таблиць:
+DOC_OBJECT:
+ID    DOC_VERSION_ID OBJECT_UID TYPE    GRAPH_ELEMENT_VERSION_ID
+9001  501            n1         NODE    90
+9002  501            a1         ANCHOR  NULL
+9003  501            a2         ANCHOR  NULL
+9004  501            edge7      EDGE    NULL
+
+DOC_OBJECT_ATTRIBUTE:
+9001  RENDER_KIND  "IMAGE"
+9001  X            240
+9001  Y            180
+9001  WIDTH        120
+9001  HEIGHT       60
+9001  ROTATION     90
+9001  MIRROR_X     false
+9001  MIRROR_Y     false
+9001  SIZE_PERCENT 100
+9001  NAME         "Фільтр"
+9002  POSITION_KIND "image-uv"
+9002  U             0
+9002  V             0.5
+9002  LABEL         "Вхід"
+9003  U             1
+9003  V             0.5
+
+DOC_OBJECT_LINK:
+source  target  type
+9002    9001    ANCHOR_OF
+9003    9001    ANCHOR_OF
+9004    9003    START_CONNECTED
+(напрямок ANCHOR->NODE та EDGE->ANCHOR — послідовний,
+якщо у вас вже використовується інший напрямок, лишіть його).
+
+NODE graphElementVersionId = 90 -> GRAPH_ELEMENT_ASSET (RENDER)
+-> FILE_ASSETS.id 123. assetId 123 НЕ є id DOC_OBJECT.
+Якщо у вас анкор не окремий DOC_OBJECT, а зазвичай атрибут ANCHORS_JSON
+у NODE: не варто штучно змінювати існуючу модель. Тоді зберігайте
+anchors як один JSON attribute із UUID та uv; link EDGE->NODE
+з додатковим anchor_uid (атрибут link чи наявна колонка). Вибрати
+одну модель. Нижче приклад для окремих ANCHOR objects, щоб показати
+роботу всіх трьох таблиць.
+
+================================================================
+11. PROJECTOR IMAGE NODE -> INDEXED ROWS
+================================================================
+Чистий модуль: формує DTO для наявного repository пакетного
+збереження. Не змінює persistence інших типів. IDs БД отримуються
+на сервері, не з snapshot. Вхід image refs уже validated.
+При багатосторінковій моделі передавайте nodes+anchors однієї сторінки,
+проектуйте для потрібного pageId і перевіряйте загальну унікальність uid.
+
+>>> FILE api/src/modules/graphic-library/imageIndexProjection.cjs
+const {CatalogError}=require('./catalog.errors.cjs');
+const arr=v=>Array.isArray(v)?v:Object.values(v??{});
+function check(ok,msg) {if(!ok) throw new CatalogError(400,'INVALID_IMAGE_DATA',msg);}
+function uid(v) {return typeof v==='string'&&v.length>0&&v.length<=128;}
+function num(v) {return typeof v==='number'&&Number.isFinite(v)&&Math.abs(v)<=1e9;}
+function attr(code,value){return {code,valueJson:JSON.stringify(value)};}
+
+function projectImageObjects(snapshot) {
+  const nodes=arr(snapshot.nodes).filter(n=>n.type==='imported-graphic');
+  const nodeIds=new Set(),allIds=new Set(),objects=[],attributes=[],links=[];
+  function addObject(object,attrs) {
+    check(uid(object.uid)&&!allIds.has(object.uid),'Invalid/duplicate object uid');
+    allIds.add(object.uid);objects.push(object);
+    for(const a of attrs) attributes.push({objectUid:object.uid,...a});
+  }
+  for(const n of nodes) {
+    nodeIds.add(n.id);
+    check(Number.isSafeInteger(n.graphElementVersionId)&&n.graphElementVersionId>0,
+      'Missing image version');
+    check([n.x,n.y,n.width,n.height,n.rotation??0,n.sizePercent??100].every(num)&&
+      n.width>0&&n.height>0&&(n.sizePercent??100)>0,'Invalid image geometry');
+    for(const key of ['mirrorX','mirrorY'])
+      check(n[key]===undefined||typeof n[key]==='boolean','Invalid mirror');
+    check(typeof (n.name??'')==='string'&&(n.name??'').length<=250,'Invalid name');
+    check(n.equipmentId==null || (typeof n.equipmentId==='string'&&n.equipmentId.length<=128) ||
+      (Number.isSafeInteger(n.equipmentId)&&n.equipmentId>0),'Invalid equipment id');
+    addObject({uid:n.id,type:'NODE',graphElementVersionId:n.graphElementVersionId},[
+      attr('RENDER_KIND','IMAGE'),attr('X',n.x),attr('Y',n.y),
+      attr('WIDTH',n.width),attr('HEIGHT',n.height),attr('ROTATION',n.rotation??0),
+      attr('MIRROR_X',n.mirrorX??false),attr('MIRROR_Y',n.mirrorY??false),
+      attr('SIZE_PERCENT',n.sizePercent??100),attr('NAME',n.name??''),
+      attr('EQUIPMENT_ID',n.equipmentId??null)
+    ]);
+  }
+  for(const a of arr(snapshot.anchors)) {
+    if(a.positionKind==='image-uv')
+      check(nodeIds.has(a.parentId),'Orphan image anchor');
+    if(!nodeIds.has(a.parentId)) continue;
+    check(a.positionKind==='image-uv'&&[a.u,a.v].every(v=>num(v)&&v>=0&&v<=1),
+      'Invalid image anchor');
+    check(typeof (a.label??'')==='string'&&(a.label??'').length<=250,'Invalid anchor label');
+    addObject({uid:a.id,type:'ANCHOR',graphElementVersionId:null},[
+      attr('POSITION_KIND','image-uv'),attr('U',a.u),attr('V',a.v),
+      attr('LABEL',a.label??'')
+    ]);
+    links.push({sourceUid:a.id,targetUid:a.parentId,type:'ANCHOR_OF'});
+  }
+  return {objects,attributes,links};
+}
+module.exports={projectImageObjects};
+<<< END FILE
+
+Як використати всередині existing save:
+const imageIndex=projectImageObjects(incomingSnapshot);
+// Ваш existing projector не повинен дублювати ці ж nodes/anchors.
+const imageObjectUids=new Set(imageIndex.objects.map(o=>o.uid));
+const baseIndex=projectExistingObjects(incomingSnapshot,{
+  excludeObjectUids:imageObjectUids // адаптувати ваш projector
+});
+// Важливо: existing edge links із targetUid image anchor НЕ виключати!
+const index={
+  objects:[...baseIndex.objects,...imageIndex.objects],
+  attributes:[...baseIndex.attributes,...imageIndex.attributes],
+  links:[...baseIndex.links,...imageIndex.links]
+};
+Перевірити всі uid глобально, всі link endpoints існують.
+Не викликати окремий commit для images.
+
+================================================================
+12. SQL / REPOSITORY. ПРИКЛАД ПАКЕТНОГО ЗБЕРЕЖЕННЯ
+================================================================
+Етап 1 вже створив DOC_OBJECT.graph_element_version_id FK.
+НЕ повторюємо ALTER TABLE. Для решти — умовні назви колонок.
+Перш ніж адаптувати:
+SELECT table_name,column_name,data_type,nullable
+FROM user_tab_columns
+WHERE table_name IN ('DOC_OBJECT','DOC_OBJECT_ATTRIBUTE',
+  'DOC_OBJECT_ATTRIBUTES','DOC_OBJECT_LINK','DOC_OBJECT_LINKS',
+  'FILE_ASSETS','DOC_ASSETS_REF')
+ORDER BY table_name,column_id;
+
+Перевірити фактичний тип атрибута: якщо EAV зі стовпцями
+VALUE_NUMBER, VALUE_TEXT, VALUE_CLOB, призначайте значення відповідно
+до attribute dictionary IDs. Не додавайте VALUE_JSON без необхідності.
+Нижче SQL для альтернативної моделі JSON values (кожне значення
+серіалізоване як JSON scalar), Oracle 21c. Якщо ваша CHECK IS JSON
+не допускає scalars, використовуйте існуючі типізовані поля або
+JSON object {"value":240}; не змінювати DDL навмання.
+
+Приклад SQL (імена адаптувати до наявних таблиць):
+MERGE INTO doc_object d
+USING (SELECT :docVersionId doc_version_id,:uid object_uid FROM dual) s
+ON (d.doc_version_id=s.doc_version_id AND d.object_uid=s.object_uid)
+WHEN MATCHED THEN UPDATE SET d.object_type=:type,
+  d.graph_element_version_id=:graphVersionId
+WHEN NOT MATCHED THEN INSERT
+  (doc_version_id,object_uid,object_type,graph_element_version_id)
+VALUES (:docVersionId,:uid,:type,:graphVersionId);
+
+Після save objects:
+SELECT id,object_uid FROM doc_object WHERE doc_version_id=:docVersionId;
+Перетворити uid -> id, потім attributes та links.
+Для кількох сторінок ключ унікальності (doc_version_id,page_id,uid)
+або UUID global для всіх сторінок. Не змішувати IDs різних версій.
+
+Приклад виконання у вашому існуючому repository:
+>>> FILE api/src/modules/graphic-library/writeImageIndexExample.cjs
+const oracledb=require('oracledb');
+
+// ПРИКЛАД adapter: replaceIndex для ВСЬОГО документа в draft.
+// Викликається після унікальності/валідації DTO. Не викликати тільки
+// з imageIndex, бо це видалить інші об'єкти. Якщо існують зовнішні
+// FK на DOC_OBJECT.ID або потрібні незмінні ID — використовуйте свій
+// existing MERGE/diff, не delete+insert. Нижче не видаляємо objects.
+// Зберігаємо ID existing records через MERGE.
+// Потребує verified unique(doc_version_id,object_uid).
+async function upsertObjects(conn,docVersionId,objects) {
+  if(!objects.length) return;
+  await conn.executeMany(`
+    MERGE INTO doc_object d
+    USING (SELECT :docVersionId doc_version_id,:uid object_uid FROM dual) s
+    ON (d.doc_version_id=s.doc_version_id AND d.object_uid=s.object_uid)
+    WHEN MATCHED THEN UPDATE SET d.object_type=:type,
+      d.graph_element_version_id=:graphVersionId
+    WHEN NOT MATCHED THEN INSERT
+      (doc_version_id,object_uid,object_type,graph_element_version_id)
+    VALUES (:docVersionId,:uid,:type,:graphVersionId)
+  `,objects.map(o=>({docVersionId,uid:o.uid,type:o.type,
+    graphVersionId:o.graphElementVersionId??null})),{
+      bindDefs:{
+        docVersionId:{type:oracledb.NUMBER},
+        uid:{type:oracledb.STRING,maxSize:512},
+        type:{type:oracledb.STRING,maxSize:100},
+        graphVersionId:{type:oracledb.NUMBER}
+      }
+    });
+}
+async function getObjectIdMap(conn,docVersionId) {
+  const rs=await conn.execute(`SELECT id,object_uid FROM doc_object
+    WHERE doc_version_id=:docVersionId`,{docVersionId},{outFormat:oracledb.OUT_FORMAT_ARRAY});
+  return new Map(rs.rows.map(r=>[r[1],r[0]]));
+}
+function resolveIndex(index,idMap) {
+  function id(uid) {
+    if(!idMap.has(uid)) throw new Error('Missing object: '+uid);
+    return idMap.get(uid);
+  }
+  return {
+    attributes:index.attributes.map(a=>({
+      objectId:id(a.objectUid),code:a.code,valueJson:a.valueJson
+    })),
+    links:index.links.map(l=>({
+      sourceId:id(l.sourceUid),targetId:id(l.targetUid),type:l.type
+    }))
+  };
+}
+// Приклад для невеликих JSON scalar значень у CLOB.
+// TO_CLOB перетворює VARCHAR2 bind на CLOB. maxSize 4000 bytes.
+// Для довгих текстів залиште ваш окремий existing CLOB writer.
+async function upsertImageAttributes(conn,attributes) {
+  if(!attributes.length) return;
+  for(const a of attributes) {
+    if(Buffer.byteLength(a.valueJson,'utf8')>4000)
+      throw new Error('Use existing CLOB writer for long attribute');
+  }
+  await conn.executeMany(`
+    MERGE INTO doc_object_attribute a
+    USING (SELECT :objectId doc_object_id,:code attribute_code FROM dual) s
+    ON (a.doc_object_id=s.doc_object_id AND a.attribute_code=s.attribute_code)
+    WHEN MATCHED THEN UPDATE SET a.value_json=TO_CLOB(:valueJson)
+    WHEN NOT MATCHED THEN INSERT (doc_object_id,attribute_code,value_json)
+    VALUES (:objectId,:code,TO_CLOB(:valueJson))
+  `,attributes,{bindDefs:{
+    objectId:{type:oracledb.NUMBER},
+    code:{type:oracledb.STRING,maxSize:128},
+    valueJson:{type:oracledb.STRING,maxSize:4000}
+  }});
+}
+async function upsertImageLinks(conn,docVersionId,links) {
+  if(!links.length) return;
+  await conn.executeMany(`
+    MERGE INTO doc_object_link l
+    USING (SELECT :docVersionId doc_version_id,:sourceId source_object_id,
+      :targetId target_object_id,:type link_type FROM dual) s
+    ON (l.doc_version_id=s.doc_version_id AND l.source_object_id=s.source_object_id
+      AND l.target_object_id=s.target_object_id AND l.link_type=s.link_type)
+    WHEN NOT MATCHED THEN INSERT
+      (doc_version_id,source_object_id,target_object_id,link_type)
+    VALUES (:docVersionId,:sourceId,:targetId,:type)
+  `,links.map(l=>({...l,docVersionId})),{bindDefs:{
+    docVersionId:{type:oracledb.NUMBER},
+    sourceId:{type:oracledb.NUMBER},targetId:{type:oracledb.NUMBER},
+    type:{type:oracledb.STRING,maxSize:128}
+  }});
+}
+module.exports={upsertObjects,getObjectIdMap,resolveIndex,
+  upsertImageAttributes,upsertImageLinks};
+<<< END FILE
+
+Точковий виклик (connection з існуючої транзакції):
+await upsertObjects(connection,docVersionId,imageIndex.objects);
+const ids=await getObjectIdMap(connection,docVersionId);
+const resolved=resolveIndex(imageIndex,ids);
+await upsertImageAttributes(connection,resolved.attributes);
+await upsertImageLinks(connection,docVersionId,resolved.links);
+// Existing edge links пишіть лише після upsert усіх objects.
+// Existing repository має виконати diff/deletion для image objects,
+// як і для інших nodes. Не робіть commit тут.
+
+У вашому наявному repository після resolveIndex:
+  attributes -> batch MERGE/INSERT DOC_OBJECT_ATTRIBUTE
+  links -> batch MERGE/INSERT DOC_OBJECT_LINK
+  delete removed links -> attributes -> objects лише поточної draft
+  (порівняти full desired IDs з DB, не чіпати STABLE/HISTORY).
+Не робити delete всіх attributes вузла якщо існують інші параметри,
+які не є частиною snapshot. Видаляйте тільки керовані snapshot rows.
+Абсолютно не виконуйте cleanup за graphElementVersionId глобально.
+
+Приклад attribute DML (якщо є UNIQUE(object_id,attribute_code)):
+MERGE INTO doc_object_attribute a
+USING(SELECT :objectId doc_object_id,:code attribute_code FROM dual)s
+ON(a.doc_object_id=s.doc_object_id AND a.attribute_code=s.attribute_code)
+WHEN MATCHED THEN UPDATE SET a.value_json=:valueJson
+WHEN NOT MATCHED THEN INSERT(doc_object_id,attribute_code,value_json)
+VALUES(:objectId,:code,:valueJson);
+
+executeMany binds: objectId NUMBER, code STRING maxSize 128,
+valueJson CLOB (node-oracledb версія з CLOB string binds;
+якщо інша версія, використати ваш існуючий CLOB writer).
+Для невеликих scalar атрибутів можна VARCHAR2 maxSize 4000 якщо DDL дозволяє.
+
+Приклад link DML (UNIQUE на version/source/target/type):
+MERGE INTO doc_object_link l
+USING(SELECT :docVersionId doc_version_id,:sourceId source_object_id,
+  :targetId target_object_id,:type link_type FROM dual)s
+ON(l.doc_version_id=s.doc_version_id AND l.source_object_id=s.source_object_id
+  AND l.target_object_id=s.target_object_id AND l.link_type=s.link_type)
+WHEN NOT MATCHED THEN INSERT
+  (doc_version_id,source_object_id,target_object_id,link_type)
+VALUES(:docVersionId,:sourceId,:targetId,:type);
+
+Якщо ви вже використовуєте DOC_OBJECT_LINK для START_CONNECTED,
+END_CONNECTED — reuse його за тим самим convention, не додавайте
+другий endpoint link. ANCHOR_OF можна замінити на existing parent_id,
+якщо ієрархія уже є. Не дублювати parent_id і link без потреби.
+
+Приклад читання для звіту/діагностики:
+SELECT d.id,d.object_uid,e.code,v.version_number,a.asset_id
+FROM doc_object d
+JOIN graph_element_version v ON v.id=d.graph_element_version_id
+JOIN graph_element e ON e.id=v.element_id
+JOIN graph_element_asset a ON a.element_version_id=v.id AND a.asset_role='RENDER'
+WHERE d.doc_version_id=:docVersionId AND e.render_type='IMAGE';
+
+Цей SQL не перевіряє access, використовуйте лише після auth.
+Відкриття схеми відбувається з snapshot, а не через EAV rebuild.
+DOC_OBJECT/attributes/links — індексація для пошуку, звітів, зв'язків.
+
+================================================================
+13. ЄДИНА ТРАНЗАКЦІЯ SAVE / APPROVE
+================================================================
+Ваш існуючий pipeline:
+  DBManager.transaction(async connection => {
+    // 1. auth + lock + revision + правильний target draft
+    // 2. прочитати baseline з БД
+    // 3. validateImageReferences + existing geometry validators
+    // 4. projectImageObjects + existing projectors
+    // 5. prepare full index (без дублювання images)
+    // 6. ваш existing saveSnapshot(CLOB)
+    // 7. ваш existing indexedRepository.persist(index)
+    // 8. commit тільки тут
+  })
+
+Якщо зараз draft зберігає тільки snapshot, а STABLE — indexed:
+- Draft save: snapshot + validation; BLOB існує з бібліотеки,
+  тому нічого не завантажуємо при натисненні Зберегти.
+- Approve: прочитати саме draft snapshot з БД, transactional index
+  створити/оновити для того ж doc_version_id, перевести draft -> stable,
+  попередній stable -> history, разом із перевіркою lock/revision.
+- Якщо approval може змінити scope не допускайте нових неваліданих
+  refs: baseline для нових image instances — попередній stable,
+  для першої stable — порожній. При архівації між draft і approval
+  цей суворий підхід відхиляє нові refs; погодьте бізнес-політику.
+- Reader route для draft/history перевіряє його snapshot.
+- Не перезаписувати історичні indexed rows під ID нового stable.
+
+Якщо draft теж індексується, усі 8 кроків виконуються при кожному save.
+Autosave не створює BLOB і не викликає окремі insert по image node.
+Save payload = JSON, не multipart, не binary.
+
+================================================================
+14. РУЧНЕ НАПОВНЕННЯ BLOB ДО АДМІНКИ
+================================================================
+Рекомендація: підготувати на комп'ютері PNG/JPEG, безпечний
+thumbnail PNG (240x240 max), а також ORIGINAL за потреби.
+PNG переважно для схем/ліній: без втрати чіткості.
+PDF/VSDX/SVG попередньо конвертувати локальним довіреним інструментом.
+Для початку публікувати тільки PNG/JPEG як RENDER.
+Можна перевіряти SHA-256 та повторно використовувати ті самі bytes.
+
+ВАРІАНТ A. Oracle SQL Developer (найпростіше для кількох елементів)
+1. Відкрити FILE_ASSETS -> Data -> Insert Row.
+2. Заповнити наявні службові поля, MIME 'image/png',
+   doc_version_id NULL (якщо незалежність assets вже реалізована).
+3. У BLOB cell відкрити editor, обрати Load/Import from file
+   (назва в різних версіях SQL Developer відрізняється).
+4. Зберегти/commit рядок, записати ID файлу.
+5. Перевірити DBMS_LOB.GETLENGTH(file_blob) > 0.
+6. Виконати нижче PL/SQL у другій транзакції.
+Не змінювати bytes існуючого опублікованого ресурсу.
+Якщо SQL Developer вимагає hash NOT NULL, сформуйте sha256 локально
+(sha256sum file.png), заповніть у фактичному форматі БД (RAW або HEX).
+Не вставляйте порожній hash. Не прив'язуйте бібліотечний файл до
+випадкового doc_version_id, який може видалитися.
+Якщо FILE_ASSETS.doc_version_id NOT NULL або CASCADE — спочатку аудит,
+див. етап 1. Не знімайте constraint без аналізу.
+
+ВАРІАНТ B. Node.js CLI (рекомендовано для більшої бібліотеки)
+Мінімальний CLI приймає PNG/JPEG, re-encode через sharp, складає
+thumbnail, hash і додає два immutable assets. Використовує ваш
+існуючий DBManager/pool і assetRepository, щоб не дублювати FILE_ASSETS.
+npm install sharp (в API/скриптовому каталозі).
+Sharp обмежує pixels на decode; не завантажуйте недовірені raw SVG.
+ORIGINAL не обов'язковий: для чистого PNG можна лише RENDER+THUMBNAIL.
+Дедуп — за hash, але якщо таблиця має DOC_VERSION_ID обов'язковий,
+спочатку нейтральний asset model.
+
+>>> FILE api/scripts/graphic-library/import-image-assets.cjs
+const fs=require('node:fs/promises');
+const crypto=require('node:crypto');
+const sharp=require('sharp');
+
+async function prepareAssets(path) {
+  const st=await fs.stat(path);
+  if(!st.isFile()||st.size>10*1024*1024) throw new Error('File too large');
+  const raw=await fs.readFile(path);
+  if(raw.length>10*1024*1024) throw new Error('File too large');
+  const decoder=sharp(raw,{limitInputPixels:20000000,failOn:'error'});
+  const meta=await decoder.metadata();
+  if(!['png','jpeg'].includes(meta.format)) throw new Error('Only PNG/JPEG input');
+  const render=await decoder.rotate().png().toBuffer({resolveWithObject:true});
+  if(render.data.length>10*1024*1024) throw new Error('Render exceeds 10 MiB');
+  const thumb=await sharp(render.data).resize(240,240,{fit:'inside',withoutEnlargement:true})
+    .png().toBuffer();
+  const make=bytes=>({bytes,mimeType:'image/png',
+    sha256:crypto.createHash('sha256').update(bytes).digest('hex')});
+  return {render:make(render.data),thumbnail:make(thumb),
+    width:render.info.width,height:render.info.height};
+}
+async function importAssets({path,withTransaction,insertOrReuseAsset}) {
+  const files=await prepareAssets(path);
+  return withTransaction(async conn=>{
+    // Adapter повертає NUMBER id існуючого/нового neutral immutable asset.
+    const renderId=await insertOrReuseAsset(conn,files.render);
+    const thumbnailId=await insertOrReuseAsset(conn,files.thumbnail);
+    return {renderId,thumbnailId,width:files.width,height:files.height};
+  });
+}
+module.exports={prepareAssets,importAssets};
+<<< END FILE
+
+Виклик із вашого CLI (приклад, адаптувати DB imports):
+const {importAssets}=require('./import-image-assets.cjs');
+const assets=await importAssets({
+  path:process.argv[2],withTransaction:dbManager.transaction.bind(dbManager),
+  insertOrReuseAsset:(conn,file)=>assetRepository.insertOrReuseNeutralAsset(conn,file)
+});
+console.log(assets); // renderId, thumbnailId, width,height
+
+Приклад INSERT всередині insertOrReuseNeutralAsset:
+INSERT INTO file_assets(file_name,mime_type,file_blob,sha256,doc_version_id)
+VALUES(:fileName,:mimeType,:bytes,:sha256,NULL) RETURNING id INTO :outId;
+node-oracledb binds: bytes Buffer (BLOB), sha256 HEX string або
+Buffer.from(sha256,'hex') для RAW; outId BIND_OUT NUMBER.
+Спочатку SELECT за hash (лише якщо reusable neutral asset),
+обробити race ORA-00001 повторним SELECT, НЕ UPDATE існуючий BLOB.
+Колонки file_name, file_blob, sha256 — умовні, адаптуйте один раз.
+Для швидкого тесту можна використати варіант A; CLI необов'язковий.
+
+PL/SQL публікації після створення assets (точні GRAPH_* поля етапу 1):
+DECLARE
+  l_category NUMBER;
+  l_element NUMBER;
+  l_version NUMBER;
+  l_actor NUMBER := :actor_id;
+BEGIN
+  SELECT id INTO l_category FROM graph_category WHERE code='CUSTOM_IMAGES';
+  INSERT INTO graph_element(code,name,category_id,render_type,object_type,
+    owner_department_id,created_by)
+  VALUES('FILTER_IMAGE','Фільтр',l_category,'IMAGE','NODE',:department_id,l_actor)
+  RETURNING id INTO l_element;
+
+  -- NULL,NULL = загальна бібліотека. Для відомчої — реальні dept/type.
+  INSERT INTO graph_element_scope(element_id,department_id,scheme_type_id,created_by)
+  VALUES(l_element,:department_id,:scheme_type_id,l_actor);
+
+  graph_library_pkg.create_draft(l_element,NULL,120,60,
+    '[{"id":"left","x":0,"y":0.5,"label":"Вхід"},
+      {"id":"right","x":1,"y":0.5,"label":"Вихід"}]',
+    '{"keepAspectRatio":true}',l_actor,l_version,'Initial image');
+
+  INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+  VALUES(l_version,:render_asset_id,'RENDER');
+  IF :thumbnail_asset_id IS NOT NULL THEN
+    INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+    VALUES(l_version,:thumbnail_asset_id,'THUMBNAIL');
+  END IF;
+  IF :original_asset_id IS NOT NULL THEN
+    INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+    VALUES(l_version,:original_asset_id,'ORIGINAL');
+  END IF;
+  graph_library_pkg.publish_version(l_version,l_actor);
+  COMMIT;
+EXCEPTION WHEN OTHERS THEN ROLLBACK;RAISE;
+END;
+/
+
+:actor_id, :render_asset_id, :thumbnail_asset_id, :original_asset_id,
+:department_id, :scheme_type_id — bind variables (задати SQL Developer
+або SQLcl перед запуском). Не використовувати випадкові ID.
+Розмір 120x60 — приклад для зображення 2:1; для іншого width/height
+підставте відповідне співвідношення. Якщо категорії CUSTOM_IMAGES
+немає — створіть її через наявну GRAPH_CATEGORY один раз.
+Не повторювати INSERT для того самого code (UNIQUE).
+Для оновлення зображення створити новий draft для існуючого element_id
+з новими assets та publish. Попередня версія стає RETIRED, усі старі
+схеми використовують попередні bytes. Не UPDATE GRAPH_ELEMENT_ASSET.
+
+Контроль:
+SELECT element_id,code,version_id,version_number,render_asset_id,thumbnail_asset_id
+FROM graph_catalog_v WHERE render_type='IMAGE';
+
+Міграція старих imported-graphic:
+1. Зробити таблицю відповідності oldCatalogElementId/oldAssetId ->
+   конкретний graphElementVersionId (перевірити фактичні bytes/hash,
+   геометрію, anchors); catalogElementId нового каталогу може відрізнятися.
+2. Оновити лише дозволені draft snapshot через окремий migration path.
+   Незмінні STABLE/HISTORY не перезаписувати без регламенту.
+   Legacy reader тимчасово використовує old asset endpoint із
+   перевіркою його docVersionId/референсів.
+3. Не вгадувати ID по назві. Не підміняти останньою версією.
+   Не включати суворий serializer/guard для старих image records,
+   доки їхній migration adapter не готовий. Для нових image тільки
+   pinned references. Після міграції встановити graphElementCode,
+   graphElementVersionNumber, assetId і graphElementVersionId.
+4. Після експорту/імпорту між різними БД resolve by code + versionNumber,
+   перевірити hash bytes та scope; не переносити локальні числові ID
+   без remapping. UUID nodes/anchors — за правилами copy.
+
+================================================================
+15. CLEANUP / FILE_ASSETS / DOC_ASSETS_REF
+================================================================
+Глобальна таблиця FILE_ASSETS не прив'язується до життєвого циклу
+однієї схеми. Видалення node не видаляє asset.
+Існуючий cleanup job повинен врахувати:
+SELECT f.id FROM file_assets f
+WHERE NOT EXISTS (SELECT 1 FROM graph_element_asset g WHERE g.asset_id=f.id)
+  AND NOT EXISTS (SELECT 1 FROM doc_assets_ref r WHERE r.asset_id=f.id)
+  -- додати перевірки ВСІХ наявних посилань, retention та temporary flag
+;
+Це лише діагностика кандидатів, НЕ готовий DELETE.
+Фізично видаляти тільки після grace period, перевірки всіх FK і
+захисту від конкурентного створення нового ref; не чіпати бібліотечні
+RETIRED assets. Якщо ORIGINAL не прив'язано до GRAPH_ELEMENT_ASSET,
+він може стати кандидатом cleanup. Ручне завантаження двома
+транзакціями має захищати тимчасові assets до publish
+(наприклад існуючий PENDING/temporary grace period).
+Етап 5: завантаження, санітизація, thumbnail, create_draft, association,
+publish у контрольованому server service. Права administrator
+та власника підрозділу перевіряти окремо.
+
+================================================================
+16. TESTS (чисті backend функції без Oracle)
+================================================================
+>>> FILE api/src/modules/graphic-library/imageStage4.test.cjs
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {partitionAndPlan,validateImageReferences}=require('./imageSaveGuard.cjs');
+const {projectImageObjects}=require('./imageIndexProjection.cjs');
+
+const n={id:'n1',type:'imported-graphic',catalogElementId:42,
+  graphElementVersionId:90,graphElementVersionNumber:1,graphElementCode:'FILTER',
+  assetId:123,x:5,y:6,width:120,height:60,rotation:90};
+const a={id:'a1',parentId:'n1',positionKind:'image-uv',u:0,v:0.5};
+test('unchanged image does not require current scope',()=>{
+  assert.equal(partitionAndPlan([{...n,x:30}],[n]).pending.length,0);
+});
+test('new image gets checked',()=>{
+  assert.equal(partitionAndPlan([{...n,id:'n2'}],[n]).pending.length,1);
+});
+test('asset substitution checked',()=>{
+  assert.equal(partitionAndPlan([{...n,assetId:999}],[n]).pending.length,1);
+});
+test('pinned image cannot become a legacy component',()=>{
+  assert.throws(()=>partitionAndPlan([{id:n.id,type:'pump'}],[n]),{status:400});
+});
+test('mixed duplicate uid rejected',()=>{
+  assert.throws(()=>partitionAndPlan([n,{id:n.id,type:'pump'}],[]),{status:400});
+});
+test('missing version rejected',()=>{
+  assert.throws(()=>partitionAndPlan([{...n,graphElementVersionId:null}],[]),{status:400});
+});
+test('allowed version validates image and passes other types to stage3',async()=>{
+  await validateImageReferences({ctx:{},incomingNodes:[n,{id:'p',type:'pump'}],
+    baselineNodes:[],currentImage:async()=>({ELEMENT_ID:42,RENDER_ASSET_ID:123,
+      VERSION_NUMBER:1,CODE:'FILTER'}),
+    validateCatalogReferences:async({incomingNodes})=>assert.equal(incomingNodes.length,1)});
+});
+test('forged asset rejected',async()=>{
+  await assert.rejects(validateImageReferences({ctx:{},incomingNodes:[{...n,assetId:999}],
+    baselineNodes:[],currentImage:async()=>({ELEMENT_ID:42,RENDER_ASSET_ID:123,
+      VERSION_NUMBER:1,CODE:'FILTER'}),validateCatalogReferences:async()=>{}}),{status:409});
+});
+test('archived new instance rejected',async()=>{
+  await assert.rejects(validateImageReferences({ctx:{},incomingNodes:[n],
+    baselineNodes:[],currentImage:async()=>null,
+    validateCatalogReferences:async()=>{}}),{status:409});
+});
+test('project node and anchor then link',()=>{
+  const r=projectImageObjects({nodes:[n],anchors:[a]});
+  assert.equal(r.objects.length,2);
+  assert.equal(r.objects[0].graphElementVersionId,90);
+  assert.equal(r.objects[1].graphElementVersionId,null);
+  assert.deepEqual(r.links,[{sourceUid:'a1',targetUid:'n1',type:'ANCHOR_OF'}]);
+  assert.equal(r.attributes.find(x=>x.code==='WIDTH').valueJson,'120');
+});
+test('orphan anchor rejected',()=>{
+  assert.throws(()=>projectImageObjects({nodes:[],anchors:[a]}),{status:400});
+});
+test('invalid UV rejected',()=>{
+  assert.throws(()=>projectImageObjects({nodes:[n],anchors:[{...a,u:1.5}]}),{status:400});
+});
+test('invalid geometry rejected',()=>{
+  assert.throws(()=>projectImageObjects({nodes:[{...n,width:0}],anchors:[]}),{status:400});
+});
+<<< END FILE
+
+Команда:
+node --test api/src/modules/graphic-library/imageStage4.test.cjs
+
+Frontend unit tests (pure module, no Next/Konva):
+>>> FILE frontend/src/entities/graphic-element/lib/imageNodeSnapshot.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createImageInstance,prepareImageSnapshot,restoreImageSnapshot}
+  from './imageNodeSnapshot.js';
+const item={id:42,versionId:90,versionNumber:1,code:'FILTER',assetId:123,
+  title:'Фільтр',defaultWidth:120,defaultHeight:60,
+  templateAnchors:[{id:'left',u:0,v:0.5}]};
+let i=0;
+const uid=()=>String(++i);
+test('prepare/restore preserves geometry and anchor IDs',()=>{
+  const {node,anchors}=createImageInstance(item,{x:20,y:40},uid);
+  node.rotation=90;node.mirrorX=true;node.width=180;
+  node.objectUrl='blob:temporary';node.image={runtime:true};
+  const snapshot=prepareImageSnapshot({nodes:[node],anchors});
+  assert.equal(snapshot.nodes[0].objectUrl,undefined);
+  assert.equal(snapshot.nodes[0].image,undefined);
+  const restored=restoreImageSnapshot(JSON.parse(JSON.stringify(snapshot)));
+  assert.deepEqual(restored,snapshot);
+  assert.equal(restored.nodes[0].rotation,90);
+  assert.equal(restored.nodes[0].width,180);
+  assert.equal(restored.anchors[0].id,anchors[0].id);
+  assert.equal(restored.anchors[0].parentId,node.id);
+});
+test('separate instances receive separate node/anchor IDs',()=>{
+  const a=createImageInstance(item,{x:0,y:0},uid);
+  const b=createImageInstance(item,{x:0,y:0},uid);
+  assert.notEqual(a.node.id,b.node.id);
+  assert.notEqual(a.anchors[0].id,b.anchors[0].id);
+  assert.equal(a.node.assetId,b.node.assetId);
+});
+test('image snapshot excludes other node types',()=>{
+  const a=createImageInstance(item,{x:0,y:0},uid);
+  const result=prepareImageSnapshot({nodes:[a.node,{id:'pump',type:'pump'}],
+    anchors:[...a.anchors,{id:'p1',parentId:'pump'}]});
+  assert.equal(result.nodes.length,1);
+  assert.equal(result.anchors.length,1);
+});
+<<< END FILE
+
+node --test frontend/src/entities/graphic-element/lib/imageNodeSnapshot.test.mjs
+Для Node 22+ ESM syntax detection; на старих версіях використати
+ваш existing test runner або package.json type:module в тестовому каталозі.
+
+Інтеграційний checklist:
+[ ] Видимість каталогу department/type, загальний/відомчий, reader.
+[ ] PUT/DELETE favorite повторно, інший користувач не бачить моє обране.
+[ ] Preview не видає чужий BLOB за довільним graphVersionId.
+[ ] Reader savedRender лише для версії, яку має право відкрити.
+[ ] Спроба підставити docVersionId іншої схеми -> deny.
+[ ] 2 nodes з одного template -> різні UUID та anchor UUID.
+[ ] save payload без Blob/Image/object URL/Base64.
+[ ] DOC_OBJECT.graph_element_version_id = versionId, не assetId.
+[ ] DOC_OBJECT_ATTRIBUTE геометрія, DOC_OBJECT_LINK endpoints ті самі.
+[ ] Save та rollback усіх індексів разом зі snapshot.
+[ ] Відкриття старої stable/history після публікації v2 показує v1.
+[ ] Відновлення після reload зберігає rotation, width, height, mirror.
+[ ] Connector посилається на той самий anchor.id до і після reload.
+[ ] Zoom/pan, resize та rotation не перемальовують UV неправильно.
+[ ] Нове зображення preview до save; після save savedRender.
+[ ] При мережевій помилці placeholder, snapshot не руйнується.
+[ ] Експорт SVG/PDF через нове API, той самий RENDER.
+[ ] Видалення node/схеми не видаляє бібліотечні BLOB.
+[ ] Cleanup job не зачіпає GRAPH_ELEMENT_ASSET.
+[ ] Ручна публікація нового елемента, оновлення image dialog.
+[ ] Legacy images перевірено/мігровано перед суворою валідацією.
+
+ПОРЯДОК ВПРОВАДЖЕННЯ:
+1. Перевірити FILE_ASSETS незалежність, колонки та cleanup.
+2. Ручно додати 1 PNG + thumbnail і опублікувати GRAPH_ELEMENT.
+3. API catalog, preview, savedRender, favorites; перевірити права.
+4. Адаптувати існуючий Dialog та insertGraphic.
+5. Додати image serializer та restore, renderer cache.
+6. Підключити guard + projector до batch save / approval.
+7. Перевірити старі snapshots та backward compatibility.
+8. Перевірити SVG/PDF export, copy/import.
+9. Етап 5 — admin UI, publish нових версій і доступів.
+
+КІНЕЦЬ ПАКЕТА

@@ -1,0 +1,1254 @@
+АЛЬБОМ СХЕМ — ЕТАП 3
+Динамічний каталог програмних графічних елементів
+Oracle 21c + Node.js/Express + Next.js + Zustand + MUI + Konva
+JavaScript, без TypeScript
+
+1. МЕТА І МЕЖІ
+============================================================
+Етап 1 створив GRAPH_ELEMENT, GRAPH_CATEGORY, GRAPH_ELEMENT_SCOPE,
+GRAPH_ELEMENT_VERSION, GRAPH_CATALOG_V та інші таблиці.
+Етап 2 зареєстрував компоненти, graphicManifest.json, graphicRegistry.js,
+legacyGraphicTypes.js. Не змінюємо їх формат.
+
+Тепер Oracle визначає, що доступно для додавання на конкретну схему,
+а registry визначає, як намалювати елемент. Код React не зберігаємо в БД.
+Існуючі інструменти (лінії, текст, ZVT, таблиці, зображення через окрему
+кнопку тощо) лишаємо без змін. Етап 3 замінює тільки статичні кнопки
+програмних NODE. IMAGE, thumbnail BLOB та обране — етап 4.
+
+Потік:
+  EditorCanvas -> GET /api/schemes/:schemeId/graphic-catalog
+    -> auth -> scheme edit context -> service -> repository -> Oracle
+    -> useGraphicCatalogStore -> GraphicCatalogToolbar
+    -> вибір елемента -> canvasController -> useCanvasStore.nodes
+    -> NodeLayer -> graphicRegistry -> Konva component.
+
+Окремий каталог Zustand, а не частина snapshot. У snapshot тільки
+фактично додані nodes, їх параметри та посилання на конкретну версію.
+Каталог завантажуємо один раз при вході в editor, при зміні схеми,
+контексту прав або явному оновленні. Не робимо HTTP при кожному кліку.
+
+Важливо: реальний код API/редактора недоступний. Нижче — повні нові
+модулі + точки інтеграції для існуючих auth/DBManager/canvasController.
+Назви їх методів, shape node, шлях імпорту і спосіб координат
+потрібно адаптувати один раз. SQL і registry відповідають етапам 1–2.
+Приклади API CommonJS, frontend ESM. Якщо API ESM, замініть require
+на import і module.exports на export.
+
+2. СТРУКТУРА
+============================================================
+api/src/modules/graphic-library/
+  catalog.repository.cjs
+  catalog.service.cjs
+  catalog.routes.cjs
+  catalog.errors.cjs
+  catalogAccess.cjs
+  catalogSaveGuard.cjs
+  catalog.test.cjs
+
+frontend/src/entities/graphic-element/
+  api/fetchGraphicCatalog.js
+  model/useGraphicCatalogStore.js
+  lib/createCatalogNode.js
+  lib/resolveNodeRenderer.js
+frontend/src/features/graphic-catalog/
+  ui/GraphicCatalogToolbar.jsx
+  model/useGraphicCatalog.js
+  model/useCatalogPlacement.js
+frontend існуючі:
+  EditorCanvas, NodeLayer, useCanvasStore, canvasController
+
+3. API: КОНТРАКТ
+============================================================
+GET /api/schemes/123/graphic-catalog
+Authorization: Bearer <token>
+Query: afterId (default 0), limit (default 200, max 200)
+Response 200:
+{
+  "items": [{
+    "elementId": 17,
+    "versionId": 31,
+    "versionNumber": 1,
+    "code": "GATE_VALVE",
+    "name": "Засувка",
+    "designation": null,
+    "categoryId": 4,
+    "categoryName": "Арматура",
+    "categoryOrder": 10,
+    "sortOrder": 100,
+    "renderType": "COMPONENT",
+    "objectType": "NODE",
+    "rendererKey": "gate_valve_v1",
+    "width": 60,
+    "height": 36,
+    "anchors": [{"id":"left","x":0,"y":0.5}],
+    "defaultProps": {"strokeWidth":2},
+    "keywords": null
+  }],
+  "nextAfterId": null
+}
+
+401 — відсутній/невалідний токен; 403 — немає доступу редактора;
+404 — схема не існує (або приховується від сторонніх);
+400 — невірний ID/пагінація; 409 — при збереженні застаріла версія;
+500 — внутрішня помилка; клієнту не передаємо Oracle stack.
+Cache-Control: private, no-store — не кешувати відповіді між користувачами.
+Запит не приймає departmentId/schemeTypeId від клієнта. Схема визначає
+ці поля на сервері. Окремо перевіряємо право editor відповідного
+підрозділу (cross-department view не надає це право).
+Якщо дозволено редактору edit-all, але не використовувати чужі
+відомчі елементи, параметр restrictedDepartmentAllowed залишається false.
+
+4. API: ПОМИЛКИ
+============================================================
+>>> FILE api/src/modules/graphic-library/catalog.errors.cjs
+class CatalogError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+function integer(value, name, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  if (!['string','number'].includes(typeof value) || !/^[0-9]+$/.test(String(value))) {
+    throw new CatalogError(400, 'INVALID_INPUT', name + ' is invalid');
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new CatalogError(400, 'INVALID_INPUT', name + ' is invalid');
+  }
+  return n;
+}
+module.exports = { CatalogError, integer };
+<<< END FILE
+
+5. API: REPOSITORY
+============================================================
+Використовуємо view з етапу 1: вона вже повертає тільки ACTIVE +
+PUBLISHED, але не є security view. Приєднуємо JSON версії
+окремо, бо його немає у view. Не беремо BLOB.
+CLOB -> STRING через fetchInfo per-column, без зміни global fetchAsString.
+Якщо ваш node-oracledb використовує fetchTypeHandler, можна застосувати
+його замість fetchInfo. Запит виконується на connection з пулу.
+
+Сортування для пагінації по element_id; відображення категорій та
+sortOrder виконується на фронті. LIMIT + 1 дає ознаку наступної сторінки.
+Якщо адміністратор публікує під час завантаження, можливий змішаний
+зріз між сторінками; на даному етапі це допустимо, бо ID версії
+фіксується, а при save нові вузли перевіряються повторно.
+
+>>> FILE api/src/modules/graphic-library/catalog.repository.cjs
+const oracledb = require('oracledb');
+
+const SCOPE_PREDICATE = `
+  EXISTS (
+    SELECT 1
+    FROM graph_element_scope s
+    WHERE s.element_id = c.element_id
+      AND (
+        s.department_id IS NULL OR (
+          s.department_id = :departmentId
+          AND :restrictedDepartmentAllowed = 1
+        )
+      )
+      AND (
+        s.scheme_type_id IS NULL OR
+        s.scheme_type_id = :schemeTypeId
+      )
+  )
+`;
+
+const LIST_SQL = `
+  SELECT c.element_id, c.version_id, c.version_number,
+         c.code, c.name, c.designation, c.category_id,
+         CASE WHEN cat.is_active = 1 THEN cat.name
+              ELSE 'Інші' END AS category_name,
+         CASE WHEN cat.is_active = 1 THEN cat.sort_order
+              ELSE 999999 END AS category_order,
+         c.sort_order, c.render_type, c.object_type,
+         c.renderer_key, c.default_width, c.default_height,
+         c.search_keywords, v.anchors_json, v.default_props_json
+  FROM graph_catalog_v c
+  JOIN graph_element_version v ON v.id = c.version_id
+  JOIN graph_category cat ON cat.id = c.category_id
+  WHERE c.render_type = 'COMPONENT'
+    AND c.object_type = 'NODE'
+    AND c.element_id > :afterId
+    AND ${SCOPE_PREDICATE}
+  ORDER BY c.element_id
+  FETCH NEXT :fetchLimit ROWS ONLY
+`;
+
+function scopeBinds(ctx) {
+  return {
+    departmentId: ctx.departmentId,
+    schemeTypeId: ctx.schemeTypeId,
+    restrictedDepartmentAllowed: ctx.restrictedDepartmentAllowed ? 1 : 0
+  };
+}
+
+function mapRow(row) {
+  const anchors = JSON.parse(row.ANCHORS_JSON);
+  const defaultProps = JSON.parse(row.DEFAULT_PROPS_JSON);
+  if (!Array.isArray(anchors) || !defaultProps ||
+      typeof defaultProps !== 'object' || Array.isArray(defaultProps)) {
+    throw new Error('Invalid catalog metadata: ' + row.VERSION_ID);
+  }
+  return {
+    elementId: row.ELEMENT_ID,
+    versionId: row.VERSION_ID,
+    versionNumber: row.VERSION_NUMBER,
+    code: row.CODE,
+    name: row.NAME,
+    designation: row.DESIGNATION,
+    categoryId: row.CATEGORY_ID,
+    categoryName: row.CATEGORY_NAME,
+    categoryOrder: row.CATEGORY_ORDER,
+    sortOrder: row.SORT_ORDER,
+    renderType: row.RENDER_TYPE,
+    objectType: row.OBJECT_TYPE,
+    rendererKey: row.RENDERER_KEY,
+    width: row.DEFAULT_WIDTH,
+    height: row.DEFAULT_HEIGHT,
+    anchors,
+    defaultProps,
+    keywords: row.SEARCH_KEYWORDS
+  };
+}
+
+async function listCatalog(connection, ctx, {afterId, limit}) {
+  const result = await connection.execute(LIST_SQL, {
+    ...scopeBinds(ctx), afterId, fetchLimit: limit + 1
+  }, {
+    outFormat: oracledb.OUT_FORMAT_OBJECT,
+    fetchInfo: {
+      ANCHORS_JSON: {type: oracledb.STRING},
+      DEFAULT_PROPS_JSON: {type: oracledb.STRING}
+    }
+  });
+  const rows = result.rows.slice(0, limit);
+  return {
+    items: rows.map(mapRow),
+    nextAfterId: result.rows.length > limit
+      ? rows[rows.length - 1].ELEMENT_ID : null
+  };
+}
+
+// Для save: перевірка тільки нових або змінених catalog references.
+async function listAllowedVersions(connection, ctx, versionIds) {
+  const result = new Map();
+  // Обмежені batches, bind variables; не інтерполюємо значення.
+  for (let offset = 0; offset < versionIds.length; offset += 500) {
+    const batch = versionIds.slice(offset, offset + 500);
+    const binds = scopeBinds(ctx);
+    const names = batch.map((id, index) => {
+      const name = 'id' + index;
+      binds[name] = id;
+      return ':' + name;
+    });
+    const response = await connection.execute(`
+      SELECT c.version_id, c.element_id, c.code, c.renderer_key
+      FROM graph_catalog_v c
+      WHERE c.render_type = 'COMPONENT'
+        AND c.object_type = 'NODE'
+        AND c.version_id IN (${names.join(',')})
+        AND ${SCOPE_PREDICATE}
+    `, binds, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+    for (const row of response.rows) result.set(row.VERSION_ID, row);
+  }
+  return result;
+}
+module.exports = {listCatalog, listAllowedVersions, mapRow};
+<<< END FILE
+
+Індекси попереднього етапу достатні для першої реалізації.
+Не додавайте дублюючі індекси. За потреби EXPLAIN PLAN і DBMS_XPLAN.
+Для десятків/сотень компонентів декілька сторінок по 200 — недорого.
+Категорії неактивні групуються під "Інші", не скасовують scope.
+
+6. API: ADAPTER ДО ІСНУЮЧИХ РОЛЕЙ
+============================================================
+Не створюємо нову систему доступу. Узгоджуємо три існуючі методи:
+  findScheme(connection, schemeId) -> {id, departmentId, schemeTypeId}
+  canEditScheme(connection, userId, scheme) -> boolean
+  canUseDepartmentGraphics(connection, userId, scheme) -> boolean
+Останній метод має враховувати role editor, department і schemeType.
+Адміністратор не стає editor автоматично. Superadmin — за правилами
+вашого застосунку. Якщо доступ через роль підрозділу, перевіряйте
+комбінацію ролі і scope, а не незалежний список ролей (уникнути
+edit одного підрозділу + read іншого = edit обох).
+
+>>> FILE api/src/modules/graphic-library/catalogAccess.cjs
+const { CatalogError, integer } = require('./catalog.errors.cjs');
+
+function makeCatalogAccess({findScheme, canEditScheme,
+                            canUseDepartmentGraphics}) {
+  return async function resolveEditContext(connection, user, schemeId) {
+    if (!user || !user.id) {
+      throw new CatalogError(401, 'UNAUTHENTICATED', 'Потрібна авторизація');
+    }
+    const userId = integer(user.id, 'userId');
+    const scheme = await findScheme(connection, schemeId);
+    if (!scheme) {
+      throw new CatalogError(404, 'SCHEME_NOT_FOUND', 'Схему не знайдено');
+    }
+    if (!await canEditScheme(connection, userId, scheme)) {
+      throw new CatalogError(403, 'EDIT_FORBIDDEN', 'Немає права редагування');
+    }
+    return {
+      userId,
+      schemeId,
+      departmentId: integer(scheme.departmentId, 'departmentId'),
+      schemeTypeId: integer(scheme.schemeTypeId, 'schemeTypeId'),
+      restrictedDepartmentAllowed: Boolean(
+        await canUseDepartmentGraphics(connection, userId, scheme)
+      )
+    };
+  };
+}
+module.exports = {makeCatalogAccess};
+<<< END FILE
+
+Якщо схеми бувають без departmentId, явно дозвольте NULL в адаптері
+та повертайте false для restrictedDepartmentAllowed. NULL scheme
+type не повинен випадково відкрити всі типи. Поточна версія сувора.
+Не використовуйте req.body.userId. Користувач тільки з middleware,
+яке верифікувало токен; навіть при валідному токені перевіряємо схему.
+
+7. API: SERVICE, CONTROLLER, ROUTER
+============================================================
+>>> FILE api/src/modules/graphic-library/catalog.service.cjs
+const repository = require('./catalog.repository.cjs');
+const {integer} = require('./catalog.errors.cjs');
+
+function makeCatalogService({withConnection, resolveEditContext}) {
+  return {
+    async list(user, rawSchemeId, rawQuery) {
+      const schemeId = integer(rawSchemeId, 'schemeId');
+      const afterId = integer(rawQuery.afterId ?? 0, 'afterId', 0);
+      const limit = integer(rawQuery.limit ?? 200, 'limit', 1, 200);
+      return withConnection(async connection => {
+        const ctx = await resolveEditContext(connection, user, schemeId);
+        return repository.listCatalog(connection, ctx, {afterId, limit});
+      });
+    }
+  };
+}
+module.exports = {makeCatalogService};
+<<< END FILE
+
+>>> FILE api/src/modules/graphic-library/catalog.routes.cjs
+const express = require('express');
+const {CatalogError} = require('./catalog.errors.cjs');
+
+function makeCatalogRouter({authMiddleware, service}) {
+  const router = express.Router();
+  // Controller: лише HTTP, жодного SQL.
+  router.get('/:schemeId/graphic-catalog', authMiddleware, async (req,res,next) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const data = await service.list(req.user, req.params.schemeId, req.query);
+      res.json(data);
+    } catch (err) {
+      if (err instanceof CatalogError) {
+        return res.status(err.status).json({code:err.code,message:err.message});
+      }
+      next(err); // існуючий error middleware, не показувати Oracle stack
+    }
+  });
+  return router;
+}
+module.exports = {makeCatalogRouter};
+<<< END FILE
+
+Підключення у вашому server/app.js (фрагмент, адаптуйте імпорти):
+>>> SNIPPET
+const {makeCatalogAccess} = require('./modules/graphic-library/catalogAccess.cjs');
+const {makeCatalogService} = require('./modules/graphic-library/catalog.service.cjs');
+const {makeCatalogRouter} = require('./modules/graphic-library/catalog.routes.cjs');
+
+const resolveEditContext = makeCatalogAccess({
+  findScheme: (conn,id) => schemesRepository.findContextById(conn,id),
+  canEditScheme: (conn,userId,scheme) => accessService.canEditScheme(conn,userId,scheme),
+  canUseDepartmentGraphics: (conn,userId,scheme) =>
+    accessService.canUseDepartmentGraphics(conn,userId,scheme)
+});
+
+// Якщо DBManager уже має read-only withConnection — використайте його.
+async function withConnection(fn) {
+  const conn = await pool.getConnection(); // ваш вже створений Oracle pool
+  try { return await fn(conn); }
+  finally { await conn.close(); }
+}
+
+const catalogService = makeCatalogService({withConnection,resolveEditContext});
+app.use('/api/schemes',makeCatalogRouter({authMiddleware,service:catalogService}));
+<<< END SNIPPET
+
+Не створюйте pool в route. Якщо authentication вже застосований до
+всього /api/schemes, не дублюйте його; залиште перевірку контексту.
+
+8. FRONTEND: API
+============================================================
+Використайте наявний customfetch/api.js та механізм bearer token.
+Нижче transport з явним tokenProvider, який передається при виклику.
+За наявності cookie auth замініть лише цей модуль (credentials).
+Не зберігайте токен у Zustand каталогу. API_BASE може бути існуючим
+Next.js proxy URL. При різних DNS використовуйте налаштований CORS/HTTPS.
+
+>>> FILE frontend/src/entities/graphic-element/api/fetchGraphicCatalog.js
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || '/api';
+
+export async function fetchGraphicCatalog(schemeId, {signal, getToken}) {
+  const token = await getToken();
+  if (!token) throw new Error('Потрібна авторизація');
+  const items = [];
+  let afterId = 0;
+  // 10 000 елементів — захист від безмежного циклу/помилки API.
+  for (let page = 0; page < 50; page++) {
+    const query = new URLSearchParams({afterId:String(afterId),limit:'200'});
+    const response = await fetch(
+      API_BASE + '/schemes/' + encodeURIComponent(schemeId) + '/graphic-catalog?' + query,
+      {headers:{Authorization:'Bearer ' + token},signal,cache:'no-store'}
+    );
+    if (!response.ok) {
+      const error = new Error(
+        response.status === 403 ? 'Немає доступу до бібліотеки' :
+        response.status === 401 ? 'Сесія завершилась' : 'Не вдалося завантажити бібліотеку'
+      );
+      error.status = response.status;
+      throw error;
+    }
+    const data = await response.json();
+    if (!Array.isArray(data.items)) throw new Error('Некоректна відповідь каталогу');
+    items.push(...data.items);
+    if (data.nextAfterId === null) return items;
+    if (!Number.isSafeInteger(data.nextAfterId) || data.nextAfterId <= afterId) {
+      throw new Error('Некоректна пагінація каталогу');
+    }
+    afterId = data.nextAfterId;
+  }
+  throw new Error('Перевищено ліміт каталогу');
+}
+<<< END FILE
+
+9. FRONTEND: ZUSTAND, ОКРЕМИЙ STORE
+============================================================
+Один активний каталог. Не persist в localStorage — права можуть
+змінитися, дані іншого користувача не повинні відображатися.
+key = userId + schemeId + accessRevision/session generation.
+AbortController + generation захищають від гонок зміни схеми.
+Не очищуємо сам canvas при очищенні каталогу.
+
+>>> FILE frontend/src/entities/graphic-element/model/useGraphicCatalogStore.js
+import {create} from 'zustand';
+import {fetchGraphicCatalog} from '../api/fetchGraphicCatalog';
+
+let generation = 0;
+let activeAbort = null;
+const empty = {
+  contextKey:null, items:[], status:'idle', error:null,
+  selectedVersionId:null
+};
+
+export const useGraphicCatalogStore = create((set,get) => ({
+  ...empty,
+
+  clear() {
+    generation++;
+    activeAbort?.abort();
+    activeAbort = null;
+    set({...empty,items:[]});
+  },
+
+  async load({contextKey,schemeId,getToken,force=false}) {
+    const state = get();
+    if (!force && state.contextKey === contextKey &&
+        ['loading','ready'].includes(state.status)) return;
+    activeAbort?.abort();
+    const attempt = ++generation;
+    const abort = new AbortController();
+    activeAbort = abort;
+    set({...empty,contextKey,status:'loading',items:[]});
+    try {
+      const items = await fetchGraphicCatalog(schemeId,{
+        getToken,signal:abort.signal
+      });
+      if (generation !== attempt) return;
+      set({items,status:'ready',error:null});
+    } catch (error) {
+      if (generation !== attempt || abort.signal.aborted) return;
+      set({items:[],status:'error',error:error.message,selectedVersionId:null});
+    } finally {
+      if (generation === attempt) activeAbort = null;
+    }
+  },
+
+  select(versionId,contextKey) {
+    const state = get();
+    if (state.status !== 'ready' || state.contextKey !== contextKey) return false;
+    if (!state.items.some(item => item.versionId === versionId)) return false;
+    set({selectedVersionId:versionId});
+    return true;
+  },
+
+  cancel() {set({selectedVersionId:null});}
+}));
+<<< END FILE
+
+>>> FILE frontend/src/features/graphic-catalog/model/useGraphicCatalog.js
+'use client';
+import {useEffect,useCallback} from 'react';
+import {useGraphicCatalogStore} from '@/entities/graphic-element/model/useGraphicCatalogStore';
+
+export function useGraphicCatalog({userId,schemeId,canEdit,getToken,accessRevision=0}) {
+  const contextKey = canEdit && userId != null && schemeId != null
+    ? JSON.stringify([userId,schemeId,accessRevision]) : null;
+  const load = useGraphicCatalogStore(s=>s.load);
+  const clear = useGraphicCatalogStore(s=>s.clear);
+
+  useEffect(()=>{
+    if (!contextKey) {clear();return;}
+    load({contextKey,schemeId,getToken});
+    return ()=>clear();
+  },[contextKey,schemeId,getToken,load,clear]);
+
+  const reload = useCallback(()=>{
+    if (contextKey) return load({contextKey,schemeId,getToken,force:true});
+  },[contextKey,schemeId,getToken,load]);
+  return {contextKey,reload};
+}
+<<< END FILE
+
+getToken має бути стабільною функцією через useCallback або імпортом
+з auth service; не створюйте нову inline callback на кожен render.
+Монтувати useGraphicCatalog лише один раз у EditorCanvas/EditorLayout,
+не окремо в кожній кнопці. На logout викликати clear() додатково.
+При socket.on('update') для GRAPH_LIBRARY_CHANGED — reload за
+потреби, перевіривши що подія стосується каталогу; не використовувати
+будь-яке "update" як reload. Без WebSocket достатньо ручного refresh.
+
+10. MUI: КОМПАКТНА ПАНЕЛЬ ЕЛЕМЕНТІВ
+============================================================
+Дизайн зберігає існуючу панель інструментів, але група NODE динамічна.
+Категорії: кнопки/accordion, пошук локальний, коротка назва і позначення.
+Поки thumbnail немає, використовуємо текстові кнопки; якщо вже є
+локальні icon-компоненти, підключіть їх через власну мапу rendererKey.
+Не рендерити Konva component всередині HTML Button без Konva Stage.
+Кнопка IMAGE залишається на своєму місці (етап 4).
+
+>>> FILE frontend/src/features/graphic-catalog/ui/GraphicCatalogToolbar.jsx
+'use client';
+import {useMemo,useState} from 'react';
+import {
+  Accordion,AccordionSummary,AccordionDetails,Alert,Box,Button,
+  CircularProgress,IconButton,Stack,TextField,Tooltip,Typography
+} from '@mui/material';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import RefreshIcon from '@mui/icons-material/Refresh';
+import {useGraphicCatalogStore} from '@/entities/graphic-element/model/useGraphicCatalogStore';
+import {hasGraphicRenderer} from '@/entities/graphic-element/lib/graphicRegistry';
+
+function groupItems(items, query) {
+  const q = query.trim().toLocaleLowerCase('uk');
+  const groups = new Map();
+  for (const item of items) {
+    const label = [item.name,item.code,item.designation,item.keywords]
+      .filter(Boolean).join(' ').toLocaleLowerCase('uk');
+    if (q && !label.includes(q)) continue;
+    const key = item.categoryName === 'Інші' && item.categoryOrder === 999999
+      ? 'inactive' : String(item.categoryId);
+    if (!groups.has(key)) groups.set(key,{
+      key,name:item.categoryName,order:item.categoryOrder,items:[]
+    });
+    groups.get(key).items.push(item);
+  }
+  return [...groups.values()]
+    .sort((a,b)=>a.order-b.order || a.name.localeCompare(b.name,'uk'))
+    .map(group=>({...group,items:group.items.sort((a,b)=>
+      a.sortOrder-b.sortOrder || a.name.localeCompare(b.name,'uk') ||
+      a.elementId-b.elementId
+    )}));
+}
+
+export function GraphicCatalogToolbar({contextKey,reload,onSelect}) {
+  const [search,setSearch] = useState('');
+  const current = useGraphicCatalogStore(s=>s.contextKey);
+  const status = useGraphicCatalogStore(s=>s.status);
+  const items = useGraphicCatalogStore(s=>s.items);
+  const error = useGraphicCatalogStore(s=>s.error);
+  const selected = useGraphicCatalogStore(s=>s.selectedVersionId);
+  const groups = useMemo(()=>groupItems(items,search),[items,search]);
+
+  if (!contextKey) return null;
+  if (current !== contextKey || status === 'idle' || status === 'loading') {
+    return <Stack direction="row" alignItems="center" spacing={1} sx={{p:1}}>
+      <CircularProgress size={18}/><Typography variant="body2">
+        Завантаження бібліотеки…
+      </Typography>
+    </Stack>;
+  }
+  if (status === 'error') {
+    return <Alert severity="error" action={<Button onClick={reload}>Повторити</Button>}>
+      {error}
+    </Alert>;
+  }
+  return <Box sx={{p:1,minWidth:180}}>
+    <Stack direction="row" spacing={0.5} alignItems="center">
+      <TextField size="small" label="Пошук елемента" fullWidth
+        value={search} onChange={e=>setSearch(e.target.value)}/>
+      <Tooltip title="Оновити каталог">
+        <IconButton onClick={reload} aria-label="Оновити каталог"><RefreshIcon/></IconButton>
+      </Tooltip>
+    </Stack>
+    {!groups.length && <Typography variant="body2" sx={{py:2}}>
+      {items.length ? 'Нічого не знайдено' : 'Немає доступних елементів'}
+    </Typography>}
+    {groups.map(group=><Accordion key={group.key} disableGutters defaultExpanded>
+      <AccordionSummary expandIcon={<ExpandMoreIcon/>}>
+        <Typography variant="body2">{group.name} ({group.items.length})</Typography>
+      </AccordionSummary>
+      <AccordionDetails sx={{p:0.5}}>
+        <Box sx={{display:'flex',flexWrap:'wrap',gap:0.5}}>
+          {group.items.map(item=>{
+            const supported = hasGraphicRenderer(item.rendererKey);
+            return <Tooltip key={item.versionId} title={supported
+              ? item.name+' · '+item.code : 'Компонент відсутній у цьому релізі'}>
+              <span>
+                <Button size="small" sx={{textTransform:'none'}}
+                  disabled={!supported}
+                  variant={selected===item.versionId?'contained':'outlined'}
+                  onClick={()=>onSelect(item)}>
+                  {item.designation || item.name}
+                </Button>
+              </span>
+            </Tooltip>;
+          })}
+        </Box>
+      </AccordionDetails>
+    </Accordion>)}
+  </Box>;
+}
+<<< END FILE
+
+Версія з наявними іконками (опційно):
+const toolbarIcons = {gate_valve_v1:GateValveIcon, pump_v1:PumpIcon};
+const Icon = toolbarIcons[item.rendererKey];
+<Button startIcon={Icon ? <Icon/> : undefined}>...</Button>
+Це тільки React HTML/SVG icons, наявні в панелі, не Konva Node.
+Іконка не визначає renderer; rendererKey лишається джерелом істини.
+
+11. NODE FACTORY
+============================================================
+Новий node фіксує versionId та rendererKey, не актуальну на момент
+відкриття іншу версію. Дані з defaultProps не spread у кореневий
+об'єкт, щоб не перезаписати id, позицію, equipmentId та ін.
+Координати anchors з етапу 2 нормалізовані 0..1. На рівні вузла
+рекомендуємо зберігати їх у такому вигляді. Якщо ваш AnchorLayer
+очікує local pixel coords, перетворюйте в адаптері при обчисленні:
+localX = anchor.x * node.width; localY = anchor.y * node.height.
+Обертання/масштаб/offset використовує існуюча world transform.
+Не множте двічі width на scale, якщо при resize він скидається до 1.
+
+>>> FILE frontend/src/entities/graphic-element/lib/createCatalogNode.js
+export function createCatalogNode(item, position, id = globalThis.crypto.randomUUID()) {
+  if (item.renderType !== 'COMPONENT' || item.objectType !== 'NODE' ||
+      !Number.isSafeInteger(item.versionId) || item.versionId <= 0 ||
+      !Number.isSafeInteger(item.elementId) || item.elementId <= 0 ||
+      typeof item.rendererKey !== 'string' || !item.rendererKey ||
+      !Number.isFinite(item.width) || item.width <= 0 ||
+      !Number.isFinite(item.height) || item.height <= 0 ||
+      !Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+    throw new Error('Некоректні параметри графічного елемента');
+  }
+  const anchors = structuredClone(item.anchors);
+  const anchorIds = new Set();
+  if (!Array.isArray(anchors) || anchors.some(a=>{
+    if (!a || typeof a.id !== 'string' || !a.id || anchorIds.has(a.id) ||
+        !Number.isFinite(a.x) || a.x < 0 || a.x > 1 ||
+        !Number.isFinite(a.y) || a.y < 0 || a.y > 1) return true;
+    anchorIds.add(a.id);
+    return false;
+  })) throw new Error('Некоректні анкори');
+  return {
+    id,
+    // type тут технічний discriminator нового об'єкта.
+    // Якщо ваші алгоритми використовують конкретний type (pump, gateValve),
+    // замініть на визначений локальний mapping rendererKey -> legacy type.
+    type:'catalogComponent',
+    graphElementId:item.elementId,
+    graphElementVersionId:item.versionId,
+    graphElementCode:item.code,
+    rendererKey:item.rendererKey,
+    x:position.x,y:position.y,
+    width:item.width,height:item.height,
+    rotation:0,scaleX:1,scaleY:1,
+    anchors,
+    graphicProps:structuredClone(item.defaultProps),
+    equipmentId:null,
+    name:item.name
+  };
+}
+<<< END FILE
+
+Використовуйте існуючий генератор ID, якщо він уже є. Не використовувати
+elementId як id node: з одним елементом бібліотеки створюємо багато nodes.
+equipmentId — ID реального обладнання, graphElementId — шаблон фігури.
+Це незалежні посилання.
+
+12. CANVAS CONTROLLER / USECANVASSTORE
+============================================================
+Якщо у вас nodes — масив, додайте (або використайте існуючий) action:
+>>> SNIPPET useCanvasStore
+addNode: (node) => set(state => ({nodes:[...state.nodes,node]})),
+<<< END SNIPPET
+
+Якщо nodes — keyed object:
+>>> SNIPPET useCanvasStore
+addNode: (node) => set(state => ({nodes:{...state.nodes,[node.id]:node}})),
+<<< END SNIPPET
+
+Використовуйте тільки один варіант. Не дублюйте наявний addNode,
+особливо якщо він уже забезпечує undo/redo, dirty flag, history.
+В canvasController додаємо метод в існуючий export object або
+іменовану функцію відповідно до структури вашого файлу:
+>>> SNIPPET canvasController.js
+import {createCatalogNode} from '@/entities/graphic-element/lib/createCatalogNode';
+import {hasGraphicRenderer} from '@/entities/graphic-element/lib/graphicRegistry';
+import {useGraphicCatalogStore} from '@/entities/graphic-element/model/useGraphicCatalogStore';
+// useCanvasStore імпортуйте своїм існуючим шляхом.
+
+export function addNodeFromCatalog({versionId,contextKey,position,canEdit}) {
+  if (!canEdit) throw new Error('Режим перегляду');
+  const state = useGraphicCatalogStore.getState();
+  if (state.contextKey !== contextKey || state.status !== 'ready') {
+    throw new Error('Каталог змінився. Виберіть елемент повторно');
+  }
+  const item = state.items.find(i=>i.versionId===versionId);
+  if (!item || !hasGraphicRenderer(item.rendererKey)) {
+    throw new Error('Елемент недоступний');
+  }
+  const node = createCatalogNode(item,position);
+  useCanvasStore.getState().addNode(node);
+  return node;
+}
+<<< END SNIPPET
+
+Не передавайте item.defaultProps через довільний context menu input.
+Беремо його з поточного store по versionId. Це UX-захист, не security.
+API save все одно перевіряє нові references. Якщо useCanvasStore
+використовує batch history, обгорніть addNode одним history command.
+
+13. ВИБІР ЕЛЕМЕНТА І РОЗМІЩЕННЯ НА СХЕМІ
+============================================================
+UX: натиснув елемент, курсор переходить у режим додавання, клікнув
+на вільній області схеми, створюється node. Escape скасовує режим.
+Панорамування або drag не має створити node. Рекомендований режим:
+one-shot (після додавання скидаємо selection). Для серійного
+додавання можна додати окремий toggle пізніше.
+
+З огляду на вашу функцію worldCoordinate використовуйте її один раз
+для stage click. Якщо вона вже враховує pan/zoom, не перераховуйте
+координати повторно. При наявному screen/world перетворенні узгодити
+з ContentGroup, де лежать Nodes, а не SVG DOM/pointer pageX.
+
+>>> FILE frontend/src/features/graphic-catalog/model/useCatalogPlacement.js
+'use client';
+import {useCallback,useEffect} from 'react';
+import {useGraphicCatalogStore} from '@/entities/graphic-element/model/useGraphicCatalogStore';
+import {hasGraphicRenderer} from '@/entities/graphic-element/lib/graphicRegistry';
+
+export function useCatalogPlacement({
+  contextKey,canEdit,addNodeFromCatalog,worldCoordinate,snapToGrid,onError
+}) {
+  const current = useGraphicCatalogStore(s=>s.contextKey);
+  const selected = useGraphicCatalogStore(s=>s.selectedVersionId);
+
+  const selectedVersionId = canEdit && current===contextKey ? selected : null;
+
+  const select = useCallback(item=>{
+    if (!canEdit || !hasGraphicRenderer(item.rendererKey)) return;
+    useGraphicCatalogStore.getState().select(item.versionId,contextKey);
+  },[canEdit,contextKey]);
+
+  const cancel = useCallback(()=>{
+    useGraphicCatalogStore.getState().cancel();
+  },[]);
+
+  useEffect(()=>{
+    if (selectedVersionId==null) return;
+    const onKey = e=>{if(e.key==='Escape') cancel();};
+    window.addEventListener('keydown',onKey);
+    return ()=>window.removeEventListener('keydown',onKey);
+  },[selectedVersionId,cancel]);
+
+  // true означає: подію обробили, старий click handler не викликати.
+  const placementClick = useCallback((event,{isBlank,isPanning=false}={})=>{
+    const store = useGraphicCatalogStore.getState();
+    if (!canEdit || store.contextKey !== contextKey ||
+        store.selectedVersionId == null) return false;
+    const button = event.evt?.button;
+    if (!isBlank || isPanning || (button != null && button !== 0)) return false;
+    try {
+      const world = worldCoordinate(event);
+      if (!world) throw new Error('Немає координат кліку');
+      const position = snapToGrid ? snapToGrid(world) : world;
+      addNodeFromCatalog({versionId:store.selectedVersionId,contextKey,position,canEdit});
+      cancel();
+    } catch(err) {onError?.(err.message);}
+    return true;
+  },[canEdit,contextKey,worldCoordinate,snapToGrid,addNodeFromCatalog,onError,cancel]);
+
+  return {selectedVersionId,select,cancel,placementClick};
+}
+<<< END FILE
+
+Підключення до EditorCanvas / EditorLayout (фрагмент):
+>>> SNIPPET
+const getToken = useCallback(()=>authService.getAccessToken(),[]);
+const canEdit = mode === 'editor' && permissions.canEditScheme;
+const {contextKey,reload} = useGraphicCatalog({
+  userId:user?.id,schemeId,canEdit,getToken,accessRevision
+});
+const placement = useCatalogPlacement({
+  contextKey,canEdit,addNodeFromCatalog,
+  // адаптуйте до вашої сигнатури worldCoordinate
+  worldCoordinate: event => worldCoordinate(event.target.getStage()),
+  snapToGrid: p => ({
+    x:Math.round(p.x / GRID_SIZE)*GRID_SIZE,
+    y:Math.round(p.y / GRID_SIZE)*GRID_SIZE
+  }),
+  onError:message=>setSnackbar({open:true,message,severity:'error'})
+});
+
+<GraphicCatalogToolbar contextKey={contextKey} reload={reload}
+  onSelect={item=>{
+    setActiveTool('select'); // ваш existing tool state
+    placement.select(item);
+  }}/>
+
+<Stage onClick={handleStageClick} /* решта існуючих props */>
+  {/* PaperLayer, NodeLayer, EdgeLayer, AnchorLayer ... */}
+</Stage>
+
+function handleStageClick(event) {
+  const target = event.target;
+  const stage = target.getStage();
+  // Якщо ваш PaperLayer перехоплює подію, позначте його name="paper-bg".
+  const isBlank = target===stage || target.hasName('paper-bg');
+  if (placement.placementClick(event,{
+    isBlank,
+    isPanning:isSpacePressed || wasDragged
+  })) return;
+  existingHandleStageClick(event);
+}
+<<< END SNIPPET
+
+isSpacePressed, wasDragged, GRID_SIZE, authService, existingHandle...
+це ваші інтеграційні змінні (не нові залежності). wasDragged має
+означати drag останнього gesture, не лише поточний drag.
+На touch використайте ваш onTap handler замість дублювання click.
+При переході на інший інструмент викликайте placement.cancel().
+При unmount або viewer store очищується. Панель не показується reader.
+
+14. NODELAYER — НОВІ Й СТАРІ СХЕМИ
+============================================================
+На етапі 2 існують getGraphicRenderer, resolveLegacyRendererKey.
+Новий node має rendererKey. Старий node.type можна зіставити через
+legacy mapping або залишити поточний switch. Важливо: якщо новий
+rendererKey відсутній у build, не заміняти його актуальним.
+
+>>> FILE frontend/src/entities/graphic-element/lib/resolveNodeRenderer.js
+import {getGraphicRenderer} from './graphicRegistry';
+import {resolveLegacyRendererKey} from './legacyGraphicTypes';
+
+export function resolveNodeRenderer(node) {
+  const pinned = node.graphElementVersionId != null || node.rendererKey != null;
+  if (pinned) return {
+    component:getGraphicRenderer(node.rendererKey),
+    pinned:true,key:node.rendererKey
+  };
+  const key = resolveLegacyRendererKey(node.type);
+  return {component:key ? getGraphicRenderer(key) : null,pinned:false,key};
+}
+<<< END FILE
+
+У вашому NodeLayer в існуючому map (не другий map):
+>>> SNIPPET
+import {Group,Rect,Text} from 'react-konva';
+import {resolveNodeRenderer} from '@/entities/graphic-element/lib/resolveNodeRenderer';
+
+function renderNode(node) {
+  const {component:Renderer,pinned,key} = resolveNodeRenderer(node);
+
+  // Старий switch лишаємо, поки не підтверджено однаковий props contract.
+  if (!pinned) return renderExistingNode(node);
+
+  if (!Renderer) return (
+    <Group key={node.id} x={node.x} y={node.y}
+      rotation={node.rotation ?? 0}
+      scaleX={node.scaleX ?? 1} scaleY={node.scaleY ?? 1}>
+      <Rect width={node.width} height={node.height} stroke="#d97706"
+        dash={[6,4]} strokeWidth={1}/>
+      <Text text={key || 'Невідомий компонент'} fontSize={10}
+        width={node.width} fill="#d97706"/>
+    </Group>
+  );
+
+  // Критично: повторно використати існуючу групу node, draggable,
+  // onDragStart/Move/End, onTransformEnd, onDblClick, контекстне меню,
+  // transformer ref, selection, anchor та інформаційну картку.
+  // Існуючий renderer API визначає форму props.
+  return renderNodeWithExistingHandlers(node,Renderer);
+}
+<<< END SNIPPET
+
+Якщо зараз NodeLayer обгортає компонент спільним Group:
+<Group x={node.x} y={node.y} rotation={node.rotation} ...handlers>
+  <Renderer width={node.width} height={node.height} {...visualProps}/>
+</Group>
+Якщо Renderer сам створює Group з позицією/handlers, не вкладаємо його
+в ще один Group з тими ж x/y — інакше подвійний зсув.
+Потрібно тільки один адаптер renderNodeWithExistingHandlers замість
+копіювання switch та drag handlers у 5+ різних місць.
+
+visualProps формуйте явним переліком дозволених полів для component:
+const visualProps = {strokeWidth:node.graphicProps?.strokeWidth ?? 2};
+Не spread довільні props із БД в Konva Group або callbacks.
+Відсутній renderer показує placeholder: snapshot не губиться.
+Якщо потрібно редагувати навіть placeholder, обгорніть його тим самим
+спільним wrapper як звичайний node (без другого x/y).
+Старі node.type залишаються валідними після зміни каталогу.
+
+15. ЗБЕРЕЖЕННЯ SNAPSHOT І DOC_OBJECT
+============================================================
+Приклад одного node snapshot:
+{
+  "id":"b95ad78c-1ae5-4f9b-99b5-f70b420edf50",
+  "type":"catalogComponent",
+  "graphElementId":17,
+  "graphElementVersionId":31,
+  "graphElementCode":"GATE_VALVE",
+  "rendererKey":"gate_valve_v1",
+  "x":240,"y":160,"width":60,"height":36,
+  "rotation":0,"scaleX":1,"scaleY":1,
+  "anchors":[{"id":"left","x":0,"y":0.5}],
+  "graphicProps":{"strokeWidth":2},
+  "equipmentId":null,"name":"Засувка"
+}
+Під час побудови snapshot canvasController включає ці поля (якщо
+використовуєте whitelist, додайте їх). Не зберігати весь catalog store.
+
+З етапу 1:
+ALTER TABLE DOC_OBJECT ADD (graph_element_version_id NUMBER)
+(вже виконано раніше; НЕ повторювати!)
+У наявний INSERT/MERGE DOC_OBJECT в транзакції з snapshot додати
+graph_element_version_id = :graphElementVersionId
+для старого нескаталожного node — NULL, для catalog — конкретне число.
+Не використовувати останню PUBLISHED при відкритті snapshot.
+GRAPH_ELEMENT_VERSION — FK; не зберігати width, height тільки там,
+оскільки конкретний node може бути змінений користувачем.
+Відновлення: snapshot -> useCanvasStore -> registry.
+Каталог можна навіть не відкривати в reader. Архівування елемента
+не повинно ламати старі схеми або приховувати їх існуючі об'єкти.
+
+16. BACKEND: ПЕРЕВІРКА НОВИХ REFERENCES ПРИ SAVE
+============================================================
+Виконується всередині наявної транзакції save, після edit lock та
+перевірки revision. ctx обчислюється сервером повторно.
+Поточний snapshot з БД, а не з req.body, потрібний для розрізнення
+старого використання і нового. Для draft, створеного зі stable,
+за baseline використовуйте серверний початковий stable snapshot.
+Існуючий node з тією ж незмінною версією дозволено зберегти після
+архівування (його можна перемістити/змінити розмір/видалити).
+Новий node або змінена reference — дозволено лише ACTIVE + PUBLISHED
+і scope. Копіювання старої архівованої фігури як нового node може
+бути заборонено; це свідоме правило, яке можна переглянути окремо.
+Імпорт і copy схеми теж перевіряються як нові використання.
+Валідація позицій, anchors, graphicProps і загального розміру
+snapshot — через наявну схему валідації node. Тут тільки references.
+
+>>> FILE api/src/modules/graphic-library/catalogSaveGuard.cjs
+const {CatalogError} = require('./catalog.errors.cjs');
+
+function nodesArray(nodes) {
+  if (Array.isArray(nodes)) return nodes;
+  if (nodes && typeof nodes === 'object') return Object.values(nodes);
+  throw new CatalogError(400,'INVALID_NODES','Некоректний масив nodes');
+}
+function fail(message) {
+  throw new CatalogError(400,'INVALID_GRAPH_REFERENCE',message);
+}
+function reference(node) {
+  const pinned = node.type==='catalogComponent' ||
+    node.graphElementVersionId != null || node.graphElementId != null ||
+    node.graphElementCode != null || node.rendererKey != null;
+  if (!pinned) return null;
+  if (!Number.isSafeInteger(node.graphElementVersionId) ||
+      node.graphElementVersionId <= 0 ||
+      !Number.isSafeInteger(node.graphElementId) || node.graphElementId <= 0 ||
+      typeof node.graphElementCode !== 'string' ||
+      typeof node.rendererKey !== 'string' || !node.rendererKey) fail('Неповне посилання');
+  return [node.graphElementVersionId,node.graphElementId,node.graphElementCode,node.rendererKey];
+}
+function sameReference(a,b) {
+  return a && b && a.every((v,i)=>v===b[i]);
+}
+// Узгодити цей перелік із legacyGraphicTypes.js (етап 2).
+// Після перемикання на каталог не дозволяємо обходити scope
+// створенням старого програмного type без catalog reference.
+const LEGACY_PROGRAM_TYPES = new Set(['gateValve','pump','checkValve','tank','door']);
+function planSave(incomingNodes, baselineNodes) {
+  const prior = new Map(nodesArray(baselineNodes).map(n=>[n.id,n]));
+  const seen = new Set();
+  const changed = [];
+  for (const node of nodesArray(incomingNodes)) {
+    if (!node || typeof node.id !== 'string' || !node.id || seen.has(node.id)) {
+      fail('Некоректний/повторний node.id');
+    }
+    seen.add(node.id);
+    const before = prior.has(node.id) ? reference(prior.get(node.id)) : null;
+    const now = reference(node);
+    if (before && !now) fail('Не можна відв’язати node від версії каталогу');
+    if (!now) {
+      if (LEGACY_PROGRAM_TYPES.has(node.type) &&
+          prior.get(node.id)?.type !== node.type) {
+        fail('Новий програмний node має використовувати каталог');
+      }
+      continue;
+    }
+    if (!sameReference(before,now)) changed.push({node,ref:now});
+  }
+  return changed;
+}
+async function validateCatalogReferences({
+  connection,ctx,incomingNodes,baselineNodes,listAllowedVersions
+}) {
+  const changed = planSave(incomingNodes,baselineNodes);
+  if (!changed.length) return;
+  const ids = [...new Set(changed.map(x=>x.ref[0]))];
+  const allowed = await listAllowedVersions(connection,ctx,ids);
+  for (const {node,ref} of changed) {
+    const row = allowed.get(ref[0]);
+    if (!row || row.ELEMENT_ID!==ref[1] || row.CODE!==ref[2] ||
+        row.RENDERER_KEY!==ref[3]) {
+      throw new CatalogError(409,'CATALOG_REFERENCE_UNAVAILABLE',
+        'Елемент '+node.id+' недоступний або змінився. Оновіть каталог.');
+    }
+  }
+}
+module.exports = {planSave,validateCatalogReferences};
+<<< END FILE
+
+Припущення: legacy nodes не мають полів graphElement*/rendererKey.
+Якщо у вас вже rendererKey існує у старих snapshots, приберіть
+rendererKey з умови pinned і reference(), лишіть його як дані
+тільки для перевірки catalog node. Якщо node.id число — адаптуйте
+в обох місцях з однаковою нормалізацією.
+LEGACY_PROGRAM_TYPES обов'язково синхронізувати з реальними типами
+з етапу 2. Для нових legacy копій/імпортів треба перетворити type на
+конкретний дозволений catalog reference перед save; не присвоюйте
+останню версію автоматично без перевірки сумісності геометрії.
+У загальній валідації дозволяти тільки відомі типи node, не приймати
+будь-який рядок як legacy type. Якщо існують альтернативні поля,
+через які можна вибрати renderer, включити їх у цю перевірку.
+Включати guard після вимкнення статичних програмних кнопок;
+до цього тестувати у staging. Це запобігає обходу scope через
+старий формат.
+
+В існуючій транзакції:
+>>> SNIPPET
+const {validateCatalogReferences} = require('./modules/graphic-library/catalogSaveGuard.cjs');
+const {listAllowedVersions} = require('./modules/graphic-library/catalog.repository.cjs');
+
+// connection вже з DBManager transaction, ці операції не commit окремо.
+const ctx = await resolveEditContext(connection,req.user,schemeId);
+await validateCatalogReferences({
+  connection,ctx,
+  incomingNodes:incomingSnapshot.nodes,
+  baselineNodes:databaseBaselineSnapshot.nodes,
+  listAllowedVersions
+});
+// потім існуючий saveSnapshot, saveIndexedObjects -> commit
+<<< END SNIPPET
+
+Якщо схема має декілька аркушів, перевіряти nodes всіх сторінок із
+відповідними baseline, не тільки активної. Не довіряти baseline клієнта.
+Не робити один SELECT на node: у guard versionId дедупліковано і
+перевіряється batch. Якщо публікацію/архівування треба серіалізувати
+із save до commit, узгодьте єдиний механізм блокування з admin API
+(етап 5); нині є перевірка доступності на момент виконання SQL.
+Обробити CatalogError 409 у вашому save middleware; не повертати 500.
+На клієнті залишити незбережені зміни; запропонувати refresh/заміна,
+не скидати схему автоматично.
+
+17. ВЕРСІЙНІСТЬ РЕЛІЗІВ
+============================================================
+1) Спочатку deploy frontend із новим rendererKey.
+2) Реєстрація нової версії (етап 2).
+3) Публікація в Oracle.
+4) Refresh каталогу.
+Старі keys лишаються в registry, поки існують схеми із такими
+версіями. Не змінюйте геометрію під тим самим key несумісним чином.
+Поточні rendererKey pump_v1, gate_valve_v1 — не завантажуються
+динамічним import з рядка БД. Тільки Map статично імпортованих
+компонентів. Не використовувати eval, Function або виконання JSX з БД.
+SVG/PDF export має теж розпізнати pinned rendererKey або legacy type;
+не змінювати старий exporter до моменту додавання adapter.
+
+18. ТЕСТИ
+============================================================
+Тести чистого guard та access adapter без Oracle.
+Для інтеграції test runner повинен мати правильну структуру файлів.
+
+>>> FILE api/src/modules/graphic-library/catalog.test.cjs
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {planSave,validateCatalogReferences} = require('./catalogSaveGuard.cjs');
+const {makeCatalogAccess} = require('./catalogAccess.cjs');
+const {integer} = require('./catalog.errors.cjs');
+
+const fixture = {id:'a',type:'catalogComponent',graphElementId:4,
+  graphElementVersionId:8,graphElementCode:'PUMP',rendererKey:'pump_v1'};
+const allow = new Map([[8,{ELEMENT_ID:4,CODE:'PUMP',RENDERER_KEY:'pump_v1'}]]);
+
+test('не перевіряє незмінну стару версію при move',()=>{
+  assert.equal(planSave([{...fixture,x:200}],[fixture]).length,0);
+});
+test('нова копія потребує перевірки',()=>{
+  assert.equal(planSave([fixture,{...fixture,id:'b'}],[fixture]).length,1);
+});
+test('не дозволяє видалення references існуючого node',()=>{
+  assert.throws(()=>planSave([{id:'a',type:'pump'}],[fixture]),/відв’язати/);
+});
+test('дублі ID відхиляються',()=>{
+  assert.throws(()=>planSave([fixture,fixture],[]),/повторний/);
+});
+test('legacy nodes працюють',()=>{
+  assert.equal(planSave([{id:'old',type:'pump'}],[{id:'old',type:'pump'}]).length,0);
+});
+test('новий legacy node не обходить scope',()=>{
+  assert.throws(()=>planSave([{id:'new',type:'pump'}],[]),/використовувати каталог/);
+});
+test('active version дозволена',async()=>{
+  await validateCatalogReferences({ctx:{},incomingNodes:[fixture],
+    baselineNodes:[],listAllowedVersions:async()=>allow});
+});
+test('недоступна version відхиляється',async()=>{
+  await assert.rejects(validateCatalogReferences({ctx:{},incomingNodes:[fixture],
+    baselineNodes:[],listAllowedVersions:async()=>new Map()}),{status:409});
+});
+test('підміна renderer відхиляється',async()=>{
+  await assert.rejects(validateCatalogReferences({ctx:{},
+    incomingNodes:[{...fixture,rendererKey:'pump_v99'}],baselineNodes:[],
+    listAllowedVersions:async()=>allow}),{status:409});
+});
+test('дедуплікація версій у batch',async()=>{
+  await validateCatalogReferences({ctx:{},incomingNodes:[fixture,{...fixture,id:'b'}],
+    baselineNodes:[],listAllowedVersions:async(_conn,_ctx,ids)=>{
+      assert.deepEqual(ids,[8]);return allow;
+    }});
+});
+test('reader не отримує каталог',async()=>{
+  const resolve=makeCatalogAccess({
+    findScheme:async()=>({departmentId:2,schemeTypeId:1}),
+    canEditScheme:async()=>false,canUseDepartmentGraphics:async()=>true
+  });
+  await assert.rejects(resolve(null,{id:1},12),{status:403});
+});
+test('edit-all не надає чужі відомчі права',async()=>{
+  const resolve=makeCatalogAccess({
+    findScheme:async()=>({departmentId:2,schemeTypeId:1}),
+    canEditScheme:async()=>true,canUseDepartmentGraphics:async()=>false
+  });
+  assert.deepEqual(await resolve(null,{id:1},12),{
+    userId:1,schemeId:12,departmentId:2,schemeTypeId:1,
+    restrictedDepartmentAllowed:false
+  });
+});
+test('відсутня схема',async()=>{
+  const resolve=makeCatalogAccess({findScheme:async()=>null});
+  await assert.rejects(resolve(null,{id:1},12),{status:404});
+});
+test('query validation',()=>{
+  for (const input of ['1 OR 1=1','1.5',-1,{},['1','2'],['1']]) {
+    assert.throws(()=>integer(input,'id'),{status:400});
+  }
+  assert.equal(integer('200','limit',1,200),200);
+  assert.throws(()=>integer('201','limit',1,200));
+});
+<<< END FILE
+
+cd api
+node --test src/modules/graphic-library/catalog.test.cjs
+
+19. ІНТЕГРАЦІЙНІ ТЕСТИ ORACLE/API
+============================================================
+Перевірити вручну у тестовій БД:
+- ACTIVE element, PUBLISHED version, scope NULL,NULL => editor бачить.
+- scope dept A,NULL => editor dept A бачить, dept B не бачить.
+- scope NULL,type A => схема type A бачить, type B не бачить.
+- scope dept A,type A => обидві умови одночасно; інший тип не бачить.
+- декілька scope => OR між рядками; результат не дублюється.
+- без scope => не бачить.
+- DRAFT або ARCHIVED => не бачить; старий snapshot рендериться.
+- inactive category => "Інші"; scope все ще діє.
+- IMAGE/EDGE => не з'являються в NODE toolbar.
+- reader => HTTP 403 при прямому GET; токен відсутній => 401.
+- editor edit-all без restrictedDepartmentAllowed => тільки NULL dept.
+- 201+ записів => дві сторінки без дублювання ID.
+- CLOB українською та anchors/defaultProps коректні.
+- CORS/Next proxy auth header передається.
+
+Приклад:
+  curl -i -H "Authorization: Bearer $TOKEN" \
+       "$API/api/schemes/123/graphic-catalog?limit=200"
+  curl -i "$API/api/schemes/123/graphic-catalog"
+
+Не записувати реальні токени у TXT/logs. У SQL Developer перевірити
+наявність view та даних:
+SELECT element_id, code, version_id, renderer_key
+FROM graph_catalog_v
+WHERE render_type='COMPONENT' AND object_type='NODE'
+ORDER BY element_id;
+
+20. FRONTEND CHECKLIST
+============================================================
+[ ] Старі статичні Node кнопки замінені, інші інструменти залишені.
+[ ] Editor відкрив схему — завантажився тільки її каталог.
+[ ] Пошук працює за назвою, кодом, designation, keywords.
+[ ] При reader та logout панель відсутня і store очищений.
+[ ] При швидкому switch scheme A->B відповідь A не змінює B.
+[ ] Після reload попередній selectedVersionId очищений.
+[ ] Відсутній rendererKey: кнопка disabled, старі nodes placeholder.
+[ ] Вибрав насос -> клікнув на аркуші -> створився node.
+[ ] Zoom 0.5, 1, 2 + pan -> позиція і snap коректні.
+[ ] Escape, right-click, pan, drag -> не створюють node.
+[ ] Node підтримує існуючі context menu, anchors, rotation, drag, resize.
+[ ] Undo/redo створення — одна операція.
+[ ] Два nodes одного template мають різні id.
+[ ] equipmentId не дорівнює graphElementId.
+[ ] Зберіг, перезавантажив, відкрив reader — геометрія та versionId ті самі.
+[ ] Опублікував v2: нові після refresh v2, старі досі v1.
+[ ] Архівував: нові заборонені, старі лишаються доступними для читання.
+[ ] На save backend відхиляє нову недоступну reference.
+[ ] Експорт SVG/PDF перевірено на pinned і legacy renderer (адаптер за потреби).
+
+21. ПОСЛІДОВНІСТЬ ВПРОВАДЖЕННЯ
+============================================================
+1. Виконати етап 1, етап 2 (компоненти опубліковані).
+2. Додати backend modules; адаптувати три функції доступу.
+3. Перевірити GET через curl двома editor різних dept та reader.
+4. Додати frontend API, store, hook.
+5. Підключити toolbar поруч зі старими інструментами тимчасово.
+6. Підключити factory і canvasController до existing addNode.
+7. NodeLayer: один renderer adapter, збереження drag/anchors/resize.
+8. Додати snapshot і indexed saving graph_element_version_id.
+9. У тестовому середовищі вимкнути тільки стару статичну групу
+    програмних NODE, включити guard у save transaction та обробку 409.
+10. Перевірити checklist і розгорнути frontend та backend разом.
+11. Далі етап 4: GRAPH_ELEMENT_ASSET, IMAGE, BLOB, обране,
+    thumbnails і окрема кнопка додавання зображень.
+12. Етап 5: admin UI для категорій/доступів/версій.
+
+КІНЕЦЬ ПАКЕТА

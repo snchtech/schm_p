@@ -1,0 +1,787 @@
+АЛЬБОМ СХЕМ
+ПЛАВАЮЧА ПАНЕЛЬ ROTATION / RESIZE ТА ІНДИКАТОР ПРОЦЕНТІВ
+Next.js + React Konva + MUI + Zustand · JavaScript
+Доповнення до node_transforms_package.txt
+
+1. РЕЗУЛЬТАТ
+
+Після виділення одного node над ним з'являється компактна панель:
+
+  [ − ] [ 100% ▾ ] [ + ]  [ ↶ ] [ ↷ ] [ ⇆ ] [ ⋯ ]
+
+• −/+ переходять між 50, 75, 100, 125, 150%.
+• Клік на відсоток відкриває список допустимих розмірів.
+• ↶/↷ повертають на −90°/+90°.
+• ⇆ віддзеркалює по локальній осі X. Активний стан кнопки підсвічено.
+• ⋯ відкриває додаткову команду скидання трансформацій.
+• Під час resize панель зникає, біля рамки видно фактичний відсоток
+  і, якщо він відрізняється, відсоток, який буде збережено.
+• Під час drag або pan панель прихована. Після завершення знову
+  прив'язується до нового положення вузла.
+• При zoom, scroll, зміні розміру вікна панель рухається разом із вузлом,
+  але її кнопки залишаються того самого розміру в CSS-пікселях.
+• При натисканні Shift і виділенні кількох об'єктів, у viewer та режимі
+  додавання/переміщення анкорів панелі немає.
+• Пункти контекстного меню лишаються доступними.
+• Відображення анкорів і маршрутів користується наявним preview попереднього
+  пакета. Збереження в БД і snapshot використовує вже наявні поля.
+
+ВАЖЛИВО: у межах цього завдання додаємо UI до попереднього пакета.
+Приклад використовує createNodeTransformCommands, readNodeTransform,
+nearestSize, SIZE_STEPS, useCanvasNodeTransforms, TransformableNode,
+TransformedNodes із нього. Інтеграційні назви selectedNodeIds,
+selectedEdgeIds, isPanning тощо зіставте з фактичними станами EditorCanvas.
+Вихідний репозиторій не надано, тому це пакет для інтеграції, а не
+автоматично застосований патч. Усі нові компоненти — JavaScript.
+
+2. СТРУКТУРА
+
+src/features/canvas/
+  lib/
+    canvasController.js                   ADD resetTransform
+    nodeTransforms/
+      geometry.js                        чинний
+      overlayPosition.js                 NEW
+  ui/
+    TransformableNode.jsx                ADD реєстрація Group та gesture
+    CanvasNodeTransforms.jsx             ADD передача props
+    NodeTransformToolbar.jsx             NEW
+    NodeResizeIndicator.jsx              NEW
+    NodeTransformOverlay.jsx             NEW
+    useAnchoredOverlay.js                NEW
+    EditorCanvas.jsx                     ADD підключення DOM-панелі
+
+useCanvasStore.js: перевикористовуємо nodes та patchNodeGeometry.
+Стан вибору вузлів береться з чинного механізму виділення.
+
+3. ОБРОБНИКИ CANVASCONTROLLER
+
+===== ADD lib/canvasController.js =====
+
+У функції createNodeTransformCommands(canEdit), в об'єкті return,
+після mirror(id) додайте цей метод:
+
+    resetTransform(id) {
+      return apply(id, () => ({
+        sizePercent: 100,
+        rotation: 0,
+        mirrorX: false,
+      }))
+    },
+
+Інші вже реалізовані методи перевикористовуються без дублювання:
+commands.stepSize(id, -1/1)
+commands.setSize(id, percent)
+commands.rotate(id, -1/1)
+commands.mirror(id)
+
+resetTransform використовує наявну перевірку прав в apply() і одну
+операцію patchNodeGeometry. Якщо є undo/redo, використайте той самий
+механізм історії, що й у чинних командах.
+
+4. ПОЗИЦІЮВАННЯ DOM-ПАНЕЛІ
+
+===== FILE lib/nodeTransforms/overlayPosition.js =====
+const GAP = 10
+const PAD = 6
+
+export function intersectRects(a, b) {
+  const left = Math.max(a.left, b.left)
+  const top = Math.max(a.top, b.top)
+  const right = Math.min(a.right, b.right)
+  const bottom = Math.min(a.bottom, b.bottom)
+  return right > left && bottom > top ? { left, top, right, bottom } : null
+}
+
+export function clientRectFromKonva(rect, hostRect, stageWidth, stageHeight) {
+  if (!(stageWidth > 0 && stageHeight > 0)) return null
+  const sx = hostRect.width / stageWidth
+  const sy = hostRect.height / stageHeight
+  if (!(sx > 0 && sy > 0)) return null
+
+  const left = hostRect.left + rect.x * sx
+  const top = hostRect.top + rect.y * sy
+  const right = left + rect.width * sx
+  const bottom = top + rect.height * sy
+  return [left, top, right, bottom].every(Number.isFinite)
+    ? { left, top, right, bottom }
+    : null
+}
+
+export function placeOverlay(node, bounds, width, height, kind) {
+  if (!intersectRects(node, bounds)) return null
+  if (width > bounds.right - bounds.left - PAD * 2 ||
+      height > bounds.bottom - bounds.top - PAD * 2) return null
+
+  const leftMin = bounds.left + PAD
+  const leftMax = bounds.right - PAD - width
+  const topMin = bounds.top + PAD
+  const topMax = bounds.bottom - PAD - height
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value))
+
+  // Toolbar: по центру над вузлом. Indicator: праворуч під рамкою.
+  const preferredX = kind === 'resize' ? node.right + GAP :
+    (node.left + node.right - width) / 2
+  const above = node.top - GAP - height
+  const below = node.bottom + GAP
+  const preferredY = kind === 'resize'
+    ? (below <= topMax ? below : above)
+    : (above >= topMin ? above : below)
+
+  return {
+    left: Math.round(clamp(preferredX, leftMin, leftMax)),
+    top: Math.round(clamp(preferredY, topMin, topMax)),
+  }
+}
+
+===== FILE ui/useAnchoredOverlay.js =====
+'use client'
+
+import { useLayoutEffect } from 'react'
+import {
+  clientRectFromKonva, intersectRects, placeOverlay,
+} from '../lib/nodeTransforms/overlayPosition'
+
+// panelRef: DOM-обгортка поверх Stage.
+// target: справжній зовнішній Konva.Group вибраного вузла.
+// kind: 'toolbar' | 'resize'.
+// Цикл активний лише за наявності одного вибраного вузла і видимого UI.
+// DOM-позиція оновлюється без React setState на кожному кадрі.
+export default function useAnchoredOverlay({ target, panelRef, kind }) {
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    if (!target || !panel) return
+
+    let frameId
+    let lastPosition = ''
+    let lastMaxWidth = ''
+
+    function hide() {
+      panel.style.visibility = 'hidden'
+      lastPosition = ''
+    }
+
+    function update() {
+      const stage = target.getStage()
+      const layer = target.getLayer()
+      if (!stage || !layer || !target.isVisible()) {
+        hide()
+        return
+      }
+
+      // Контракт: Stage.container() має збігатися з видимою областю
+      // canvas, без padding/border. Якщо є окремий scroll/clip-контейнер,
+      // застосуйте також його межі (див. розділ 9).
+      const hostRect = stage.container().getBoundingClientRect()
+      const viewport = {
+        left: 0, top: 0,
+        right: document.documentElement.clientWidth,
+        bottom: document.documentElement.clientHeight,
+      }
+      const bounds = intersectRects(hostRect, viewport)
+      if (!bounds) {
+        hide()
+        return
+      }
+
+      const nodeRect = clientRectFromKonva(
+        target.getClientRect(), hostRect, stage.width(), stage.height()
+      )
+      if (!nodeRect) {
+        hide()
+        return
+      }
+
+      if (bounds.right - bounds.left <= 12) {
+        hide()
+        return
+      }
+      const maxWidth = Math.floor(bounds.right - bounds.left - 12) + 'px'
+      if (lastMaxWidth !== maxWidth) {
+        panel.style.maxWidth = maxWidth
+        lastMaxWidth = maxWidth
+      }
+
+      const point = placeOverlay(
+        nodeRect, bounds, panel.offsetWidth, panel.offsetHeight, kind
+      )
+      if (!point) {
+        hide()
+        return
+      }
+
+      const key = point.left + ':' + point.top
+      if (key !== lastPosition) {
+        panel.style.left = point.left + 'px'
+        panel.style.top = point.top + 'px'
+        lastPosition = key
+      }
+      panel.style.visibility = 'visible'
+    }
+
+    function tick() {
+      update()
+      frameId = requestAnimationFrame(tick)
+    }
+
+    tick()
+    return () => {
+      cancelAnimationFrame(frameId)
+      hide()
+    }
+  }, [target, panelRef, kind])
+}
+
+Чому використано getClientRect(), а не worldCoordinate():
+worldCoordinate() знаходить точку курсора в координатах аркуша.
+Для DOM-панелі потрібна вже трансформована рамка Konva у canvas-пікселях.
+getClientRect() враховує батьківські трансформації, zoom, pan, rotation,
+resize і mirror. Потім додаємо позицію DOM-контейнера у viewport.
+Використовуємо position: fixed, тому scrollX/scrollY додавати не потрібно.
+При CSS-масштабуванні саме Stage-конвертація sx/sy коригує пропорції.
+
+5. ПЛАВАЮЧА ПАНЕЛЬ MUI
+
+===== FILE ui/NodeTransformToolbar.jsx =====
+'use client'
+
+import { useState } from 'react'
+import {
+  Paper, Stack, Box, Button, IconButton, Tooltip,
+  Menu, MenuItem, Divider,
+} from '@mui/material'
+import RemoveIcon from '@mui/icons-material/Remove'
+import AddIcon from '@mui/icons-material/Add'
+import RotateLeftIcon from '@mui/icons-material/RotateLeft'
+import RotateRightIcon from '@mui/icons-material/RotateRight'
+import FlipIcon from '@mui/icons-material/Flip'
+import ArrowDropDownIcon from '@mui/icons-material/ArrowDropDown'
+import MoreHorizIcon from '@mui/icons-material/MoreHoriz'
+import { readNodeTransform, SIZE_STEPS } from '../lib/nodeTransforms/geometry'
+
+function Tool({ title, icon, onClick, disabled = false, pressed }) {
+  return (
+    <Tooltip title={title} arrow>
+      <span>
+        <IconButton
+          size="small"
+          aria-label={title}
+          aria-pressed={pressed}
+          disabled={disabled}
+          color={pressed ? 'primary' : 'default'}
+          onClick={onClick}
+          sx={{
+            width: 34, height: 34,
+            borderRadius: 1,
+            bgcolor: pressed ? 'action.selected' : 'transparent',
+          }}
+        >
+          {icon}
+        </IconButton>
+      </span>
+    </Tooltip>
+  )
+}
+
+export default function NodeTransformToolbar({ node, commands }) {
+  const [sizeAnchor, setSizeAnchor] = useState(null)
+  const [moreAnchor, setMoreAnchor] = useState(null)
+  const { sizePercent, rotation, mirrorX } = readNodeTransform(node)
+  const min = SIZE_STEPS[0]
+  const max = SIZE_STEPS[SIZE_STEPS.length - 1]
+
+  function selectSize(value) {
+    setSizeAnchor(null)
+    commands.setSize(node.id, value)
+  }
+
+  function reset() {
+    setMoreAnchor(null)
+    commands.resetTransform(node.id)
+  }
+
+  return (
+    <Paper
+      elevation={4}
+      role="toolbar"
+      aria-label="Трансформація графічного елемента"
+      sx={{ p: 0.5, borderRadius: 2, width: 'fit-content', maxWidth: '100%' }}
+    >
+      <Stack direction="row" alignItems="center" flexWrap="wrap" gap={0.25}>
+        <Tool
+          title="Зменшити розмір"
+          icon={<RemoveIcon fontSize="small" />}
+          disabled={sizePercent <= min}
+          onClick={() => commands.stepSize(node.id, -1)}
+        />
+        <Tooltip title="Вибрати розмір" arrow>
+          <Button
+            size="small" color="inherit"
+            aria-label={`Розмір ${sizePercent} відсотків`}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(sizeAnchor)}
+            endIcon={<ArrowDropDownIcon />}
+            onClick={event => setSizeAnchor(event.currentTarget)}
+            sx={{ minWidth: 64, px: 0.5, fontVariantNumeric: 'tabular-nums' }}
+          >
+            {sizePercent}%
+          </Button>
+        </Tooltip>
+        <Tool
+          title="Збільшити розмір"
+          icon={<AddIcon fontSize="small" />}
+          disabled={sizePercent >= max}
+          onClick={() => commands.stepSize(node.id, 1)}
+        />
+        <Divider orientation="vertical" flexItem sx={{ mx: 0.25 }} />
+        <Tool
+          title="Повернути ліворуч на 90°"
+          icon={<RotateLeftIcon fontSize="small" />}
+          onClick={() => commands.rotate(node.id, -1)}
+        />
+        <Tool
+          title="Повернути праворуч на 90°"
+          icon={<RotateRightIcon fontSize="small" />}
+          onClick={() => commands.rotate(node.id, 1)}
+        />
+        <Tooltip title="Поточний кут повороту">
+          <Box component="span" sx={{ fontSize: 12, px: 0.5, minWidth: 31,
+            textAlign: 'center', color: 'text.secondary' }}>
+            {rotation}°
+          </Box>
+        </Tooltip>
+        <Tool
+          title="Віддзеркалити"
+          icon={<FlipIcon fontSize="small" />}
+          pressed={mirrorX}
+          onClick={() => commands.mirror(node.id)}
+        />
+        <Tool
+          title="Додаткові дії"
+          icon={<MoreHorizIcon fontSize="small" />}
+          onClick={event => setMoreAnchor(event.currentTarget)}
+        />
+      </Stack>
+
+      <Menu anchorEl={sizeAnchor} open={Boolean(sizeAnchor)}
+        slotProps={{ root: { 'data-canvas-ui': 'true' }, paper: { 'data-canvas-ui': 'true' } }}
+        onClose={() => setSizeAnchor(null)}>
+        {SIZE_STEPS.map(value => (
+          <MenuItem key={value} selected={value === sizePercent}
+            onClick={() => selectSize(value)}>
+            {value}%
+          </MenuItem>
+        ))}
+      </Menu>
+
+      <Menu anchorEl={moreAnchor} open={Boolean(moreAnchor)}
+        slotProps={{ root: { 'data-canvas-ui': 'true' }, paper: { 'data-canvas-ui': 'true' } }}
+        onClose={() => setMoreAnchor(null)}>
+        <MenuItem onClick={reset}>
+          Скинути розмір, поворот і дзеркальність
+        </MenuItem>
+      </Menu>
+    </Paper>
+  )
+}
+
+===== FILE ui/NodeResizeIndicator.jsx =====
+'use client'
+
+import { Box } from '@mui/material'
+import { nearestSize } from '../lib/nodeTransforms/geometry'
+
+export default function NodeResizeIndicator({ livePercent }) {
+  if (!Number.isFinite(livePercent)) return null
+  const actual = Math.round(livePercent)
+  const next = nearestSize(livePercent)
+
+  return (
+    <Box
+      sx={{
+        bgcolor: 'primary.main', color: 'primary.contrastText',
+        px: 1, py: 0.5, borderRadius: 1, whiteSpace: 'nowrap',
+        typography: 'caption', fontWeight: 600, boxShadow: 2,
+        fontVariantNumeric: 'tabular-nums',
+      }}
+    >
+      {actual}%{actual !== next ? ` → ${next}%` : ''}
+    </Box>
+  )
+}
+
+Під час жесту використовується необроблений livePercent. Після завершення
+відображення повертається до збереженого sizePercent. Наприклад, 113% → 125%.
+
+===== FILE ui/NodeTransformOverlay.jsx =====
+'use client'
+
+import { useRef } from 'react'
+import { createPortal } from 'react-dom'
+import NodeTransformToolbar from './NodeTransformToolbar'
+import NodeResizeIndicator from './NodeResizeIndicator'
+import useAnchoredOverlay from './useAnchoredOverlay'
+
+function AnchoredPanel({ target, kind, children }) {
+  const panelRef = useRef(null)
+  useAnchoredOverlay({ target, panelRef, kind })
+  const stop = event => event.stopPropagation()
+
+  // Portal: фізично панель перебуває поза Konva Stage, поверх редактора.
+  // stopPropagation потрібен для React-обробників на батьківському Canvas.
+  // Не викликаємо preventDefault на pointerdown, щоб працювали MUI Menu,
+  // Tab та focus. У ResizeIndicator pointerEvents:none.
+  return createPortal(
+    <div
+      ref={panelRef}
+      data-canvas-ui="true"
+      onPointerDown={stop}
+      onMouseDown={stop}
+      onTouchStart={stop}
+      onClick={stop}
+      onDoubleClick={stop}
+      onContextMenu={event => {
+        event.preventDefault()
+        stop(event)
+      }}
+      onWheel={stop}
+      onKeyDown={stop}
+      style={{
+        position: 'fixed', left: 0, top: 0, visibility: 'hidden',
+        width: 'max-content', zIndex: 1100,
+        pointerEvents: kind === 'resize' ? 'none' : 'auto',
+      }}
+    >
+      {children}
+    </div>,
+    document.body
+  )
+}
+
+export default function NodeTransformOverlay({
+  target, node, canEdit, blocked, gesture, preview, commands,
+}) {
+  if (!canEdit || blocked || !node || !target) return null
+  if (gesture && gesture.nodeId !== node.id) return null
+  const activeGesture = gesture?.kind
+  if (activeGesture === 'drag') return null
+
+  const resizing = activeGesture === 'resize'
+  const live = preview?.id === node.id
+    ? preview.sizePercent
+    : (node.sizePercent ?? 100)
+  const kind = resizing ? 'resize' : 'toolbar'
+
+  return (
+    <AnchoredPanel key={kind + ':' + node.id} target={target} kind={kind}>
+      {resizing
+        ? <NodeResizeIndicator livePercent={live} />
+        : <NodeTransformToolbar node={node} commands={commands} />}
+    </AnchoredPanel>
+  )
+}
+
+6. ЗМІНИ В TransformableNode.jsx
+
+Відкрийте TransformableNode з node_transforms_package.txt.
+
+6.1. До props додайте:
+
+  onSelectedTarget,
+  onGestureChange,
+
+6.2. Після визначення showTransformer додайте useLayoutEffect.
+Цей ефект реєструє тільки Group одного вузла, для якого доступний resize.
+
+  useLayoutEffect(() => {
+    if (!showTransformer || !group.current || !onSelectedTarget) return
+
+    const target = group.current
+    onSelectedTarget({ nodeId: node.id, group: target })
+
+    return () => {
+      onSelectedTarget(current => current?.group === target ? null : current)
+      onGestureChange?.(current => current?.nodeId === node.id ? null : current)
+    }
+  }, [showTransformer, node.id, onSelectedTarget, onGestureChange])
+
+ВАЖЛИВО: onSelectedTarget і onGestureChange — React setState, передані
+безпосередньо або через стабільний callback. Не створюйте новий callback
+у JSX кожен render, бо ефект очищатиме та заново встановлюватиме target.
+
+6.3. В існуючу зовнішню Group додайте:
+
+  onDragStart={event => {
+    if (event.target !== group.current) return
+    onGestureChange?.({ nodeId: node.id, kind: 'drag' })
+  }}
+  onTransformStart={event => {
+    if (event.target !== group.current) return
+    onGestureChange?.({ nodeId: node.id, kind: 'resize' })
+  }}
+
+Збережіть попередній onDragMove / onTransform — вони вже оновлюють
+preview і тим самим переміщують анкори та кінці ліній.
+Якщо onDragStart уже використовується для групового drag, додайте
+onGestureChange у наявний обробник, не замінюючи його.
+
+6.4. У кінці існуючих finishResize() і finishDrag() одразу після
+onPreview?.(null) додайте:
+
+  onGestureChange?.(current =>
+    current?.nodeId === node.id ? null : current
+  )
+
+Наявний finishResize повинен і далі:
+  1. Отримати масштаб з group.current.
+  2. Обчислити nearestSize(target.scaleX() * 100).
+  3. Записати через commands.setSize(node.id, percent).
+  4. Примусово синхронізувати scaleX/scaleY в Konva.
+  5. Викликати transformer.current?.forceUpdate().
+  6. Очистити preview та gesture.
+
+У попередньому handleTransform вже є:
+
+  onPreview?.({ ...node, ...saved, sizePercent: liveScale * 100 })
+
+Це джерело даних для NodeResizeIndicator. Розмір зі store в цей момент
+ще не змінюється. Якщо ваша реалізація вже притягує розмір під час жесту,
+показуйте фактичне проміжне значення або вже притягнений крок, який
+реально застосований у Konva.
+
+6.5. У Transformer залиште:
+
+  rotateEnabled={false}
+  flipEnabled={false}
+  keepRatio
+  centeredScaling
+  enabledAnchors={['top-left', 'top-right', 'bottom-left', 'bottom-right']}
+
+Поворот контролюють кнопки та контекстне меню. Поточний boundBoxFunc
+попереднього пакета лишається відповідальним за min/max resize.
+
+Якщо в редакторі є обробник Escape для скасування жесту, інтегруйте
+скидання onPreview(null), onGestureChange(null) у вже наявний сценарій
+скасування після відновлення геометрії з Zustand. Не очищайте preview
+раніше, ніж відновлено реальну трансформацію Konva.
+
+7. ЗМІНИ В CanvasNodeTransforms.jsx
+
+7.1. У useCanvasNodeTransforms(canEditNow) вже є preview, setPreview,
+menu, setMenu. Додайте два локальні UI-стани:
+
+  const [selectedTarget, setSelectedTarget] = useState(null)
+  const [gesture, setGesture] = useState(null)
+
+7.2. Додайте в існуючий return hook:
+
+  preview,
+  selectedTarget,
+  setSelectedTarget,
+  gesture,
+  setGesture,
+
+Інші поля return — nodes, anchors, nodesById, resolveEndpoint, commands,
+menu, setPreview, setMenu — збережіть.
+
+7.3. У TransformedNodes передайте в кожен TransformableNode додаткові props:
+
+  onSelectedTarget={feature.setSelectedTarget}
+  onGestureChange={feature.setGesture}
+
+Проп selected повинен бути true тільки для одного активного node
+(див. підключення нижче). Якщо в редакторі є окрема рамка для групи
+виділених об'єктів, її логіку залиште в чинному шарі виділення.
+
+8. ЗМІНИ В EditorCanvas.jsx
+
+Нижче цілісний приклад розташування нових компонентів відносно Stage.
+Зіставте змінні з чинним EditorCanvas. Зберігайте всі існуючі шари,
+обробники Stage, контекстне меню, логіку drag та виділення.
+
+===== ADD imports =====
+
+import NodeTransformOverlay from './NodeTransformOverlay'
+import {
+  useCanvasNodeTransforms, TransformedNodes,
+} from './CanvasNodeTransforms'
+
+===== ADD всередині EditorCanvas =====
+
+// Якщо feature вже створено — перевикористайте його.
+const feature = useCanvasNodeTransforms(canEditNow)
+
+// Контракт прикладу: selectedNodeIds/selectedEdgeIds — масиви ID.
+// Якщо є selectedObjects, використайте його загальну кількість.
+// Врахуйте також виділення інших сутностей: labels, notes, ZVT тощо.
+const singleNodeId =
+  selectedNodeIds.length === 1 &&
+  selectedEdgeIds.length === 0 &&
+  selectedOtherIds.length === 0
+    ? selectedNodeIds[0]
+    : null
+
+const selectedNode = singleNodeId == null ? null :
+  feature.nodes.find(node => node.id === singleNodeId) ?? null
+
+const target = selectedNode != null &&
+  feature.selectedTarget?.nodeId === selectedNode.id
+    ? feature.selectedTarget.group
+    : null
+
+// blocked — умови, за яких UI трансформацій створює перешкоди.
+// Підставте actual mode із редактора (наприклад, activeTool,
+// placingAnchor, isAddingConnector тощо).
+const transformUiBlocked =
+  isPanning ||
+  isGroupDragging ||
+  isAddingConnector ||
+  editingAnchorNodeId != null ||
+  Boolean(feature.menu)
+
+===== ADD у JSX =====
+
+// Схема вкладеності. Це фрагмент до чинного JSX, Stage не створюємо вдруге.
+// Всі шари залишаються у Stage. NodeTransformOverlay — сусід Stage.
+
+<>
+  <Stage ref={stageRef} width={canvasWidth} height={canvasHeight}
+    {...existingStageProps}>
+    {/* PaperLayer, EdgeLayer, інші чинні шари */}
+
+    <Layer>
+      <TransformedNodes
+        feature={feature}
+        canEdit={canEdit}
+        selectedId={singleNodeId}
+        editingAnchorNodeId={editingAnchorNodeId}
+        renderSymbol={renderSymbol}
+        onSelect={onSelectNode}
+        onPlaceAnchor={onPlaceAnchor}
+      />
+    </Layer>
+
+    {/* AnchorLayer / ZvtLayer / LabelLayer та інші */}
+  </Stage>
+
+  <NodeTransformOverlay
+    target={target}
+    node={selectedNode}
+    canEdit={canEdit}
+    blocked={transformUiBlocked}
+    gesture={feature.gesture}
+    preview={feature.preview}
+    commands={feature.commands}
+  />
+
+  {/* Чинне контекстне меню MUI та діалоги */}
+</>
+
+У реальному EditorCanvas, якщо вузли вже знаходяться в NodesLayer,
+змініть props там замість повторного додавання Layer. Наприклад:
+
+<NodesLayer
+  selectedId={singleNodeId}
+  onSelectedTarget={feature.setSelectedTarget}
+  onGestureChange={feature.setGesture}
+  ...існуючі пропси...
+/>
+
+У цьому разі NodesLayer просто передає необхідні props у
+TransformableNode. Для Shift-вибору використовуйте singleNodeId лише
+як умову показу TransformableNode Transformer. Власні рамки
+багатокомпонентного виділення зберігайте через справжній набір selectedIds.
+
+Не створюйте окремий useCanvasStore для панелі. canEditNow — чинна
+функція перевірки доступу в controller, canEdit — реактивний boolean
+поточного режиму, дозволу на версію і стану блокування.
+
+9. ПОЗИЦІОНУВАННЯ, ZOOM, PAN, СКРОЛ І ГАРЯЧІ КЛАВІШІ
+
+9.1. Контейнер Stage
+
+Бажано, щоб власний DOM-контейнер Stage мав width/height Stage й не
+містив padding або border. Внутрішній pan/zoom застосовуйте через
+Konva Stage або viewport Group, як у вашому EditorCanvas.
+
+Якщо Stage знаходиться у контейнері з overflow:hidden/auto, який
+відображає тільки частину canvas, треба врахувати його видиму область.
+Передайте в useAnchoredOverlay ref цього контейнера, додайте ref до
+масиву залежностей ефекту і після обчислення bounds:
+
+  const clipped = clipRef.current?.getBoundingClientRect()
+  const visibleBounds = clipped ? intersectRects(bounds, clipped) : bounds
+
+Виконайте перевірку !visibleBounds, далі використовуйте visibleBounds
+скрізь замість bounds для maxWidth і placeOverlay. Якщо таких контейнерів
+декілька, послідовно перетніть усі їхні клієнтські прямокутники.
+
+9.2. Глобальні hotkeys і кліки
+
+Панель має data-canvas-ui="true". Якщо EditorCanvas видаляє виділення
+через document.addEventListener('pointerdown', ..., true) або використовує
+глобальні hotkeys, додайте на початку відповідного обробника:
+
+  if (event.target instanceof Element &&
+      event.target.closest('[data-canvas-ui="true"]')) return
+
+Для MUI Menu, який використовує власний portal, у коді обох Menu вже
+додано slotProps.root і slotProps.paper з data-canvas-ui.
+Якщо у встановленій версії MUI немає slotProps, замініть ці props на
+data-canvas-ui="true" та PaperProps={{ 'data-canvas-ui': 'true' }}.
+
+Для глобальної команди Escape за потреби залиште роботу MUI Menu.
+Для натискання Delete, Ctrl+C/Ctrl+V та стрілок використовуйте наявну
+перевірку фокусу в form elements і DOM-панелі. Події натискання клавіші
+можуть приходити від document навіть за наявності stopPropagation
+у React, тому перевірка target у глобальному коді важлива.
+Коли відкрито інші MUI Dialog/Modal, додайте їхній стан в blocked.
+
+9.3. Продуктивність
+
+requestAnimationFrame працює лише коли панель або індикатор змонтовані.
+Він вимірює один Konva.Group і не робить React setState на кожному кадрі.
+Тому pan, zoom і навіть асинхронне завантаження зображення враховуються
+без підписок на кожен внутрішній дочірній елемент. Для дуже складних
+Group за потреби використайте планування вимірювань на подіях Stage
+та ResizeObserver замість постійного циклу.
+
+9.4. Сумісність з попереднім збереженням
+
+Панель не змінює структуру об'єкта. Для звичайної команди resize,
+rotate, mirror і reset чергове збереження схеми включає:
+
+  {
+    "id": "node-17",
+    "x": 420,
+    "y": 260,
+    "sizePercent": 125,
+    "rotation": 90,
+    "mirrorX": true
+  }
+
+Анкори зберігаються окремо за поточною моделлю. selectedTarget,
+gesture, preview, MUI anchorEl — стан інтерфейсу, який не включається
+до snapshot. При переході між версіями схеми доцільно перемонтувати
+EditorCanvas із key за versionId, як у попередньому пакеті.
+
+10. ПЕРЕВІРКА ПІСЛЯ ІНТЕГРАЦІЇ
+
+[ ] Вибрати один node — з'явилися ручки, toolbar, індикатори % та градусів.
+[ ] Вибрати 125% зі списку — геометрія, анкори, лінії оновилися.
+[ ] Перейти на 50% і 150% — кнопка відповідного напряму disabled.
+[ ] Повернути 4 рази на +90° — повернення у вихідну орієнтацію.
+[ ] Віддзеркалити асиметричний символ — змінюються координати анкорів.
+[ ] Розтягувати — видно live percent та очікуване округлення.
+[ ] Відпустити — фактичний масштаб збігається з написом на панелі.
+[ ] Короткий resize в межах одного кроку — Konva не лишає проміжний масштаб.
+[ ] Перетягнути node — панель прихована під час drag.
+[ ] Змінити zoom 50/100/200% та pan — позиція коректна, кнопки однакові.
+[ ] Вибрати два nodes або node + edge — панель зникає.
+[ ] Відкрити меню відсотків — selection не скидається, drag не запускається.
+[ ] Viewer — панель і ручки не доступні.
+[ ] Зберегти схему, відкрити повторно — геометрія і прив'язки відновлені.
+
+Під час підготовки пакета перевіряється чиста геометрія DOM-позиціонування.
+Для повної перевірки потрібно інтегрувати код у ваш EditorCanvas, оскільки
+зараз доступний попередній TXT, а не вихідний код додатка.
