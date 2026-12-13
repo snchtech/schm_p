@@ -1,0 +1,1128 @@
+АЛЬБОМ СХЕМ • ЕТАП 5
+Адміністративна панель • Next.js App Router, MUI, Express, Oracle 21c
+JavaScript. Кожен блок FILE перенесіть у зазначений файл.
+
+01. МАРШРУТИ Й ПІДКЛЮЧЕННЯ
+
+Головна → кнопка «Адмінпанель» → /admin → /admin/access.
+Меню зліва: 1. Налаштування доступу. 2. Бібліотека графічних елементів.
+У /admin/access поки тільки заголовок. /admin/graphics містить таблицю,
+а /admin/graphics/[elementId] — картку, доступність і всі версії.
+
+Потрібні пакети етапів 1–4. Використовуються GRAPH_* таблиці та процедури
+GRAPH_LIBRARY_PKG. Залежності: наявні MUI, @mui/icons-material, express,
+oracledb; для API upload встановіть multer (актуальна 2.x) і sharp.
+У шляхах frontend/src/app використайте app/ замість src/app, якщо
+App Router у корені. Alias @/ має вказувати на ваш src. Додайте файли
+до вже створеного admin. Збережіть наявний root layout та MUI provider.
+
+Адаптери реального проєкту:
+• authMiddleware ставить req.user.id після перевірки токена.
+• canAdmin(user) перевіряє глобальну адміністративну роль на сервері.
+  Для scoped administrator потрібна окрема фільтрація читань і мутацій.
+  Код нижче розрахований на глобального адміністратора бібліотеки.
+• authenticatedFetch(url, init) повертає raw Response і додає auth.
+  Для FormData дозволяє браузеру сформувати Content-Type з boundary.
+• withConnection(fn), withTransaction(fn) використовують чинний pool.
+  Транзакційний адаптер commit після callback або rollback при помилці.
+• VIEW_DEPARTMENT(ID, NAME), SCHEME_TYPES(ID, NAME) — назви адаптуйте.
+• FILE_ASSETS і нейтральний assetRepository використовуються з етапу 4.
+  Вкажіть фактичні назви BLOB/MIME колонок у readAsset етапу 4.
+Прямий URL /admin захищає перевірка API session. Для проєкту з серверною
+cookie-сесією додатково підключіть наявний server guard у admin/layout.
+Перевірки на Express обов'язкові для всіх маршрутів цього пакета.
+
+>>> FILE frontend/src/app/admin/layout.jsx
+import AdminShell from '@/widgets/admin-shell/AdminShell';
+
+export default function Layout({children}) {
+  return <AdminShell>{children}</AdminShell>;
+}
+<<< END FILE
+
+>>> FILE frontend/src/app/admin/page.js
+import {redirect} from 'next/navigation';
+
+export default function AdminPage() {
+  redirect('/admin/access');
+}
+<<< END FILE
+
+>>> FILE frontend/src/app/admin/access/page.jsx
+import {Typography} from '@mui/material';
+
+export default function AccessPage() {
+  return <Typography variant="h4" component="h1">Налаштування доступу</Typography>;
+}
+<<< END FILE
+
+>>> FILE frontend/src/app/admin/graphics/page.jsx
+import {GraphicsList} from '@/features/admin-graphics/GraphicsAdmin';
+
+export default function GraphicsPage() {
+  return <GraphicsList />;
+}
+<<< END FILE
+
+>>> FILE frontend/src/app/admin/graphics/[elementId]/page.jsx
+import {GraphicDetails} from '@/features/admin-graphics/GraphicsAdmin';
+
+export default async function GraphicPage({params}) {
+  const {elementId} = await params;
+  return <GraphicDetails key={elementId} id={elementId} />;
+}
+<<< END FILE
+
+>>> FILE frontend/src/features/admin-graphics/adminApi.js
+// Один імпорт для адаптації. Використайте raw fetch з етапу 4.
+import {authenticatedFetch} from '@/shared/api/authenticatedFetch';
+
+export async function adminRequest(path, {method='GET', data, signal, blob=false}={}) {
+  const multipart = data instanceof FormData;
+  const response = await authenticatedFetch('/api/admin' + path, {
+    method, signal, cache:'no-store',
+    ...(data === undefined ? {} : {
+      body: multipart ? data : JSON.stringify(data),
+      headers: multipart ? undefined : {'Content-Type':'application/json'}
+    })
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(()=>null);
+    const error = new Error(body?.message || 'Помилка запиту (' + response.status + ')');
+    error.status = response.status;
+    throw error;
+  }
+  return blob ? response.blob() : response.status === 204 ? null : response.json();
+}
+<<< END FILE
+
+>>> FILE frontend/src/widgets/admin-shell/AdminShell.jsx
+'use client';
+
+import {useEffect,useState} from 'react';
+import Link from 'next/link';
+import {usePathname} from 'next/navigation';
+import {Alert,Box,Button,CircularProgress,Drawer,List,ListItemButton,
+  ListItemText,Stack,Typography} from '@mui/material';
+import {adminRequest} from '@/features/admin-graphics/adminApi';
+
+const sections = [
+  {href:'/admin/access', label:'Налаштування доступу'},
+  {href:'/admin/graphics', label:'Бібліотека графічних елементів'}
+];
+
+export function useAdminSession(sessionKey) {
+  const [result,setResult] = useState(null);
+  useEffect(()=>{
+    const request = new AbortController();
+    adminRequest('/session',{signal:request.signal}).then(
+      ()=>{if(!request.signal.aborted) setResult({sessionKey,allowed:true});},
+      error=>{if(!request.signal.aborted) setResult({sessionKey,error});}
+    );
+    return ()=>request.abort();
+  },[sessionKey]);
+  return result?.sessionKey === sessionKey ? result : null;
+}
+
+export function AdminEntry({sessionKey}) {
+  const session = useAdminSession(sessionKey);
+  return session?.allowed ? <Button component={Link} href="/admin">Адмінпанель</Button> : null;
+}
+
+export default function AdminShell({children,sessionKey}) {
+  const session = useAdminSession(sessionKey);
+  const pathname = usePathname();
+  const [menu,setMenu] = useState(false);
+  if (!session) return <CircularProgress aria-label="Перевірка доступу"/>;
+  if (!session.allowed) return <Stack spacing={2} sx={{p:3}}>
+    <Alert severity="error">{session.error.message}</Alert>
+    <Button component={Link} href="/">На головну</Button>
+  </Stack>;
+
+  const navigation = <List aria-label="Розділи адміністратора">
+    {sections.map(({href,label})=><ListItemButton key={href}
+      href={href} component={Link} onClick={()=>setMenu(false)}
+      selected={pathname===href || pathname.startsWith(href+'/')}
+      aria-current={pathname===href || pathname.startsWith(href+'/') ? 'page' : undefined}>
+      <ListItemText primary={label}/>
+    </ListItemButton>)}
+    <ListItemButton component={Link} href="/"><ListItemText primary="На головну"/></ListItemButton>
+  </List>;
+
+  return <Box sx={{display:'flex',minHeight:'100%'}}>
+    <Box component="nav" sx={{display:{xs:'none',md:'block'},width:260,flexShrink:0,
+      borderRight:1,borderColor:'divider',p:1}}>
+      <Typography variant="h6" sx={{px:2,py:1}}>Адмінпанель</Typography>
+      {navigation}
+    </Box>
+    <Drawer open={menu} onClose={()=>setMenu(false)} sx={{display:{md:'none'}}}>
+      <Box sx={{width:260}} component="nav">{navigation}</Box>
+    </Drawer>
+    <Box component="main" sx={{flex:1,minWidth:0,p:{xs:2,md:3}}}>
+      <Button onClick={()=>setMenu(true)} sx={{display:{md:'none'},mb:2}}>Меню адміністратора</Button>
+      {children}
+    </Box>
+  </Box>;
+}
+<<< END FILE
+
+У вже наявній головній сторінці або Header додайте:
+  import {AdminEntry} from '@/widgets/admin-shell/AdminShell';
+  <AdminEntry sessionKey={sessionKey} />
+sessionKey — ідентифікатор поточної auth-сесії з useAuthStore (без
+токена у DOM). Для bearer auth дочекайтеся hydration auth store і
+передайте той самий sessionKey в AdminShell через ваш client wrapper.
+На logout оновлюйте ключ та переходьте на головну/вхід.
+Якщо у головної вже є серверний список permissions, можна показувати
+Link за цим permission, зберігаючи /session для захисту оболонки.
+
+02. BACKEND • REPOSITORY
+
+Доступність у UI показана рядками. У кожному рядку мультивибір
+підрозділів та один тип схеми або «Усі типи». Після розгортання в БД
+1 підрозділ + 1 тип = 1 GRAPH_ELEMENT_SCOPE. Порожній перелік правил
+означає відсутність доступу. Загальний доступ обирається явно.
+ARCHIVED приховується з редакторського каталогу, у картці адміна
+залишаються всі його версії. Опубліковані параметри версії незмінні.
+
+>>> FILE api/src/modules/graphic-library/adminGraphicsRepo.cjs
+const db = require('oracledb');
+const {CatalogError} = require('./catalog.errors.cjs');
+const out = {outFormat:db.OUT_FORMAT_OBJECT};
+const numberOut = {dir:db.BIND_OUT,type:db.NUMBER};
+
+async function rows(conn,sql,binds={}) {
+  return (await conn.execute(sql,binds,out)).rows;
+}
+
+function fail(status,message) {
+  throw new CatalogError(status,'ADMIN_GRAPHICS',message);
+}
+
+const fields = `SELECT e.id "id",e.code "code",e.name "name",
+  e.status "status",e.render_type "renderType",e.category_id "categoryId",
+  c.name "categoryName",e.owner_department_id "ownerDepartmentId",
+  TO_CHAR(e.updated_at,'YYYYMMDDHH24MISSFF9TZH:TZM') "revision",
+  (SELECT v.version_number FROM graph_element_version v
+    WHERE v.element_id=e.id AND v.status='PUBLISHED') "publishedVersion",
+  CASE WHEN EXISTS (SELECT 1 FROM graph_element_scope s WHERE s.element_id=e.id
+      AND s.department_id IS NULL AND s.scheme_type_id IS NULL) THEN 'ALL'
+    WHEN EXISTS (SELECT 1 FROM graph_element_scope s WHERE s.element_id=e.id) THEN 'RULES'
+    ELSE 'NONE' END "availability"
+  FROM graph_element e JOIN graph_category c ON c.id=e.category_id`;
+
+async function getElement(conn,id) {
+  const [element] = await rows(conn,fields+' WHERE e.id=:id',{id});
+  if (!element) fail(404,'Елемент не знайдено');
+  return element;
+}
+
+async function list(conn,{afterId,search,renderType,status,departmentId,categoryId}) {
+  const result = await rows(conn,fields+`
+    WHERE e.id>:afterId
+      AND (:search IS NULL OR INSTR(LOWER(e.name),LOWER(:search))>0
+        OR INSTR(LOWER(e.code),LOWER(:search))>0)
+      AND (:renderType IS NULL OR e.render_type=:renderType)
+      AND (:status IS NULL OR e.status=:status)
+      AND (:categoryId IS NULL OR e.category_id=:categoryId)
+      AND (:departmentId IS NULL OR EXISTS (
+        SELECT 1 FROM graph_element_scope s WHERE s.element_id=e.id
+          AND (s.department_id IS NULL OR s.department_id=:departmentId)))
+    ORDER BY e.id FETCH NEXT 51 ROWS ONLY
+  `,{afterId,search,renderType,status,departmentId,categoryId});
+  return {items:result.slice(0,50),next:result.length>50 ? result[49].id : null};
+}
+
+async function options(conn) {
+  return {
+    departments:await rows(conn,'SELECT id "id",name "name" FROM view_department ORDER BY name,id'),
+    categories:await rows(conn,`SELECT id "id",name "name" FROM graph_category
+      WHERE is_active=1 ORDER BY sort_order,name,id`),
+    schemeTypes:await rows(conn,'SELECT id "id",name "name" FROM scheme_types ORDER BY name,id')
+  };
+}
+
+async function details(conn,id) {
+  const element = await getElement(conn,id);
+  const scopes = await rows(conn,`SELECT department_id "departmentId",
+    scheme_type_id "schemeTypeId" FROM graph_element_scope
+    WHERE element_id=:id ORDER BY scheme_type_id,department_id`,{id});
+  const versions = await rows(conn,`SELECT v.id "id",v.version_number "versionNumber",
+    v.status "status",v.renderer_key "rendererKey",v.default_width "width",
+    v.default_height "height",v.change_note "changeNote",
+    TO_CHAR(v.created_at,'YYYY-MM-DD HH24:MI TZH:TZM') "createdAt",
+    CASE WHEN EXISTS (SELECT 1 FROM graph_element_asset a
+      WHERE a.element_version_id=v.id AND a.asset_role='RENDER') THEN 1 ELSE 0 END "hasRender"
+    FROM graph_element_version v WHERE v.element_id=:id ORDER BY v.version_number DESC`,{id});
+  return {element,scopes,versions};
+}
+
+async function validateChoices(conn,{categoryId,ownerDepartmentId,scopes}) {
+  const lookup = await options(conn);
+  if (categoryId!=null && !lookup.categories.some(x=>x.id===categoryId))
+    fail(400,'Виберіть активну категорію');
+  const departments = new Set(lookup.departments.map(x=>x.id));
+  const types = new Set(lookup.schemeTypes.map(x=>x.id));
+  if (ownerDepartmentId!=null && !departments.has(ownerDepartmentId))
+    fail(400,'Підрозділ-власник відсутній у довіднику');
+  if (scopes.some(s=>(s.departmentId!=null&&!departments.has(s.departmentId)) ||
+      (s.schemeTypeId!=null&&!types.has(s.schemeTypeId))))
+    fail(400,'Одне з правил містить відсутній підрозділ або тип схеми');
+}
+
+async function writeScopes(conn,id,scopes,actorId) {
+  await conn.execute('DELETE FROM graph_element_scope WHERE element_id=:id',{id});
+  if (scopes.length) await conn.executeMany(`
+    INSERT INTO graph_element_scope(element_id,department_id,scheme_type_id,created_by)
+    VALUES(:id,:departmentId,:schemeTypeId,:actorId)
+  `,scopes.map(s=>({...s,id,actorId})),{bindDefs:{
+    id:{type:db.NUMBER},departmentId:{type:db.NUMBER},
+    schemeTypeId:{type:db.NUMBER},actorId:{type:db.NUMBER}
+  }});
+}
+
+async function updateElement(conn,id,form,actorId) {
+  const current = await getElement(conn,id);
+  if (current.revision!==form.revision) fail(409,'Картка змінилася. Оновіть дані');
+  if (current.status==='ARCHIVED') fail(409,'Елемент архівовано');
+  // Категорія COMPONENT визначається manifest під час реєстрації.
+  const categoryId = current.renderType==='IMAGE' ? form.categoryId : current.categoryId;
+  await validateChoices(conn,{...form,categoryId:categoryId===current.categoryId?null:categoryId});
+  await conn.execute(`UPDATE graph_element SET name=:name,category_id=:categoryId,
+    owner_department_id=:ownerDepartmentId,updated_by=:actorId WHERE id=:id`,
+    {id,name:form.name,categoryId,ownerDepartmentId:form.ownerDepartmentId,actorId});
+  await writeScopes(conn,id,form.scopes,actorId);
+}
+
+async function createImage(conn,form,actorId) {
+  await validateChoices(conn,form);
+  const result = await conn.execute(`
+    INSERT INTO graph_element(code,name,category_id,owner_department_id,render_type,object_type,created_by)
+    VALUES(:code,:name,:categoryId,:ownerDepartmentId,'IMAGE','NODE',:actorId)
+    RETURNING id INTO :newId
+  `,{code:form.code,name:form.name,categoryId:form.categoryId,
+    ownerDepartmentId:form.ownerDepartmentId,actorId,newId:numberOut});
+  const id = result.outBinds.newId[0];
+  await writeScopes(conn,id,form.scopes,actorId);
+  return id;
+}
+
+async function createImageDraft(conn,id,data,assets,actorId,insertOrReuseAsset) {
+  const parent = await getElement(conn,id);
+  if (parent.renderType!=='IMAGE' || parent.status==='ARCHIVED') fail(409,'Версію не можна додати');
+  const result = await conn.execute(`BEGIN
+    graph_library_pkg.create_draft(:id,NULL,:width,:height,:anchors,
+      '{"keepAspectRatio":true}',:actorId,:versionId,:note);
+  END;`,{id,width:data.width,height:data.height,
+    anchors:{val:JSON.stringify(data.anchors),type:db.CLOB},actorId,
+    versionId:numberOut,note:data.note||null});
+  const versionId = result.outBinds.versionId;
+  for (const [role,asset] of Object.entries(assets)) {
+    const assetId = await insertOrReuseAsset(conn,asset);
+    await conn.execute(`INSERT INTO graph_element_asset(element_version_id,asset_id,asset_role)
+      VALUES(:versionId,:assetId,:role)`,{versionId,assetId,role});
+  }
+  return versionId;
+}
+
+async function activate(conn,id,versionId,actorId) {
+  const element = await getElement(conn,id);
+  if (element.status==='ARCHIVED') fail(409,'Елемент архівовано');
+  if (element.availability==='NONE') fail(409,'Спочатку збережіть доступність елемента');
+  const [version] = await rows(conn,`SELECT status,version_number FROM graph_element_version
+    WHERE element_id=:id AND id=:versionId`,{id,versionId});
+  if (!version) fail(404,'Версію не знайдено');
+  if (version.STATUS!=='DRAFT' || version.VERSION_NUMBER <= (element.publishedVersion ?? 0))
+    fail(409,'Оберіть новішу чернетку');
+  await conn.execute('BEGIN graph_library_pkg.publish_version(:versionId,:actorId); END;',
+    {versionId,actorId});
+}
+
+async function renderId(conn,id,versionId) {
+  const [row] = await rows(conn,`SELECT a.asset_id FROM graph_element_asset a
+    JOIN graph_element_version v ON v.id=a.element_version_id
+    JOIN graph_element e ON e.id=v.element_id
+    WHERE e.id=:id AND e.render_type='IMAGE' AND v.id=:versionId AND a.asset_role='RENDER'`,
+    {id,versionId});
+  if (!row) fail(404,'Прев’ю недоступне');
+  return row.ASSET_ID;
+}
+
+async function archive(conn,id,actorId) {
+  await conn.execute('BEGIN graph_library_pkg.archive_element(:id,:actorId); END;', {id,actorId});
+}
+
+module.exports = {list,details,options,getElement,updateElement,createImage,
+  createImageDraft,activate,archive,renderId,fail};
+<<< END FILE
+
+03. СИНХРОНІЗАЦІЯ З СЕРВЕРНИМ MANIFEST
+
+У oracleRegistration.cjs етапу 2 приберіть module-level присвоєння
+oracledb.outFormat і oracledb.fetchAsString. У loadState для categories,
+elements, versions передайте options outFormat: OUT_FORMAT_OBJECT
+в кожний SELECT. У versions додайте до options:
+  fetchInfo: {ANCHORS_JSON:{type:oracledb.STRING},
+              DEFAULT_PROPS_JSON:{type:oracledb.STRING}}
+Перевірте інші SELECT цього модуля, якщо локальна версія відрізняється.
+Окремий CLI після змін теж використовує ці локальні execute options.
+І CLI, і API використовують lockRegistration(conn) для записів.
+Синхронізація бере manifest з API-релізу та створює чернетки.
+Якщо registrationScopes свідомо містить NULL,NULL, явно передайте
+allowGlobalRegistration:true у makeAdminGraphSync. Інакше старт API
+відхиляє цей конфіг за правилом validateScopes з етапу 2.
+Зміна категорії чи назви наявного COMPONENT під час sync обробляється
+за правилами планувальника етапу 2. Рендерер повинен бути розгорнутий
+у frontend-релізі до публікації відповідної версії.
+Не приймайте JSON manifest з браузера. Для нових компонентів без
+registrationScopes застосуйте чинну політику етапу 2 і перевірте
+область доступу перед публікацією. У пакеті publishNew=false.
+
+>>> FILE api/src/modules/graphic-library/adminGraphSync.cjs
+const {createHash} = require('node:crypto');
+const {fail} = require('./adminGraphicsRepo.cjs');
+
+function makeAdminGraphSync({manifest,scopes,validateManifest,validateScopes,
+  loadState,makePlan,applyPlan,allowGlobalRegistration=false}) {
+  validateManifest(manifest);
+  validateScopes(scopes,manifest,allowGlobalRegistration);
+
+  async function build(conn) {
+    const state = await loadState(conn);
+    const result = makePlan(manifest,state,{scopes,allowNewVersion:true,publishNew:false});
+    const canonical = JSON.stringify(result,(_,value)=>{
+      if (value && typeof value === 'object' && !Array.isArray(value))
+        return Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]]));
+      return value;
+    });
+    return {...result,token:createHash('sha256').update(canonical).digest('hex')};
+  }
+
+  return {
+    async preview(conn) {
+      const {plan,issues,warnings,token} = await build(conn);
+      return {plan:plan.map(({action,code,reason})=>({action,code,reason})),
+        issues,warnings,token};
+    },
+    async apply(conn,token,actorId) {
+      // Роутер уже отримав lockRegistration у транзакції.
+      const result = await build(conn);
+      if (result.token!==token) fail(409,'План змінився. Оновіть попередній перегляд');
+      if (result.issues.length) fail(409,'План містить конфлікти');
+      return {applied:await applyPlan(conn,result.plan,actorId)};
+    }
+  };
+}
+
+module.exports = {makeAdminGraphSync};
+<<< END FILE
+
+04. EXPRESS • ВАЛІДАЦІЯ, ЗАВАНТАЖЕННЯ І МАРШРУТИ
+
+>>> FILE api/src/modules/graphic-library/adminGraphicsRouter.cjs
+const express = require('express');
+const multer = require('multer');
+const sharp = require('sharp');
+const {createHash} = require('node:crypto');
+const {CatalogError,integer} = require('./catalog.errors.cjs');
+const repo = require('./adminGraphicsRepo.cjs');
+const {fail} = repo;
+const maxBytes = 10*1024*1024;
+const upload = multer({limits:{fileSize:maxBytes,files:1,fields:1,fieldSize:32768}}).single('file');
+
+function label(value,max,required=true) {
+  if (typeof value!=='string' || value.trim().length>max || (required&&!value.trim()))
+    fail(400,'Некоректне текстове поле');
+  return value.trim();
+}
+function id(value) {return integer(value,'id');}
+function optionalId(value) {return value==null || value==='' ? null : id(value);}
+function enumValue(value,allowed) {
+  if (value==null || value==='') return null;
+  if (!allowed.includes(value)) fail(400,'Некоректне значення фільтра');
+  return value;
+}
+
+function parseScopes(form) {
+  if (!['NONE','ALL','RULES'].includes(form.availability)) fail(400,'Оберіть доступність');
+  if (form.availability==='NONE') return [];
+  if (form.availability==='ALL') return [{departmentId:null,schemeTypeId:null}];
+  if (!Array.isArray(form.scopes) || !form.scopes.length || form.scopes.length>250)
+    fail(400,'Додайте від 1 до 250 правил');
+  const seen = new Set();
+  return form.scopes.map(rule=>{
+    if (!rule || typeof rule!=='object') fail(400,'Некоректне правило');
+    const departmentId = optionalId(rule.departmentId);
+    const schemeTypeId = optionalId(rule.schemeTypeId);
+    if (departmentId==null && schemeTypeId==null) fail(400,'Загальний доступ виберіть окремо');
+    const key = departmentId+'/'+schemeTypeId;
+    if (seen.has(key)) fail(400,'Правила доступності дублюються');
+    seen.add(key);
+    return {departmentId,schemeTypeId};
+  });
+}
+
+function metadata(form) {
+  if (!form || typeof form!=='object') fail(400,'Заповніть дані елемента');
+  return {name:label(form.name,250),categoryId:id(form.categoryId),
+    ownerDepartmentId:optionalId(form.ownerDepartmentId),scopes:parseScopes(form)};
+}
+
+function uploadForm(req) {
+  let data;
+  try {data=JSON.parse(req.body?.data);} catch {fail(400,'Некоректні дані завантаження');}
+  if (!data || typeof data!=='object') fail(400,'Некоректні дані завантаження');
+  if (!req.file?.buffer?.length) fail(400,'Оберіть PNG або JPEG');
+  return data;
+}
+
+async function processImage(file,form) {
+  let render,thumbnail;
+  try {
+    const decoder = sharp(file.buffer,{limitInputPixels:20000000,failOn:'error'});
+    const info = await decoder.metadata();
+    if (!['png','jpeg'].includes(info.format) || (info.pages??1)>1)
+      fail(415,'Підтримуються статичні PNG і JPEG');
+    render = await decoder.rotate().png().toBuffer({resolveWithObject:true});
+    thumbnail = await sharp(render.data).resize(240,240,{fit:'inside',withoutEnlargement:true}).png().toBuffer();
+  } catch(error) {
+    if (error instanceof CatalogError) throw error;
+    fail(400,'Зображення пошкоджене або перевищує ліміт пікселів');
+  }
+  if (render.data.length>maxBytes) fail(413,'Підготовлений PNG перевищує 10 МіБ');
+  const width = Number(form.width);
+  const height = Math.round(width * render.info.height/render.info.width * 10000)/10000;
+  if (!Number.isFinite(width) || width<1 || width>5000 ||
+      width!==Number(width.toFixed(4)) || height<=0 || height>5000)
+    fail(400,'Некоректні розміри фігури на схемі');
+
+  const anchors = form.anchors ?? [];
+  const used = new Set();
+  if (!Array.isArray(anchors) || anchors.length>50) fail(400,'Допустимо до 50 анкорів');
+  const normalized = anchors.map(anchor=>{
+    if (!anchor || ![anchor.x,anchor.y].every(n=>typeof n==='number'&&n>=0&&n<=1))
+      fail(400,'Координати анкорів мають бути у межах 0..1');
+    const key = label(anchor.id,80);
+    if (used.has(key)) fail(400,'Дубль коду анкора');
+    used.add(key);
+    return {id:key,x:anchor.x,y:anchor.y,label:label(anchor.label??'',120,false)};
+  });
+
+  function asset(bytes,name) {
+    return {bytes,fileName:name,mimeType:'image/png',
+      sha256:createHash('sha256').update(bytes).digest('hex')};
+  }
+  return {data:{width,height,anchors:normalized,note:label(form.note??'',1000,false)},
+    assets:{RENDER:asset(render.data,'render.png'),THUMBNAIL:asset(thumbnail,'thumbnail.png')}};
+}
+
+function makeAdminGraphicsRouter({authMiddleware,canAdmin,withConnection,withTransaction,
+  lockRegistration,sync,readAsset,insertOrReuseAsset}) {
+  const router = express.Router();
+  const handle = fn => (req,res,next)=>Promise.resolve().then(()=>fn(req,res,next)).catch(next);
+  router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store');next();});
+  router.use(authMiddleware);
+  router.use(handle(async(req,_res,next)=>{
+    if (!req.user?.id) fail(401,'Увійдіть до застосунку');
+    if (await canAdmin(req.user)!==true) fail(403,'Потрібен доступ адміністратора');
+    req.adminId = id(req.user.id);
+    next();
+  }));
+
+  function write(fn) {
+    return withTransaction(async conn=>{
+      await lockRegistration(conn);
+      return fn(conn);
+    });
+  }
+  const root = '/graphics';
+  router.get('/session',(_req,res)=>res.json({allowed:true}));
+  router.get(root+'/options',handle(async(_req,res)=>{
+    res.json(await withConnection(repo.options));
+  }));
+  router.get(root,handle(async(req,res)=>{
+    const q=req.query;
+    res.json(await withConnection(conn=>repo.list(conn,{
+      afterId:integer(q.afterId??0,'afterId',0),
+      search:q.search==null?null:label(q.search,100,false)||null,
+      renderType:enumValue(q.type,['COMPONENT','IMAGE']),
+      status:enumValue(q.status,['ACTIVE','DRAFT','ARCHIVED']),
+      departmentId:optionalId(q.departmentId),categoryId:optionalId(q.categoryId)
+    })));
+  }));
+
+  router.get(root+'/sync/plan',handle(async(_req,res)=>{
+    res.json(await withConnection(conn=>sync.preview(conn)));
+  }));
+  router.post(root+'/sync/apply',handle(async(req,res)=>{
+    const token=label(req.body?.token,64);
+    res.json(await write(conn=>sync.apply(conn,token,req.adminId)));
+  }));
+
+  router.post(root+'/images',upload,handle(async(req,res)=>{
+    const form=uploadForm(req);
+    const code=label(form.code,100);
+    if (!/^[A-Z0-9_]+$/.test(code)) fail(400,'Код має містити A–Z, 0–9 або _');
+    const input={...metadata(form),code};
+    const {data,assets}=await processImage(req.file,form);
+    const result=await write(async conn=>{
+      const elementId=await repo.createImage(conn,input,req.adminId);
+      const versionId=await repo.createImageDraft(conn,elementId,data,assets,req.adminId,insertOrReuseAsset);
+      return {elementId,versionId};
+    });
+    res.status(201).json(result);
+  }));
+
+  router.get(root+'/:id',handle(async(req,res)=>{
+    res.json(await withConnection(conn=>repo.details(conn,id(req.params.id))));
+  }));
+  router.patch(root+'/:id',handle(async(req,res)=>{
+    const form={...metadata(req.body),revision:label(req.body.revision,64)};
+    await write(conn=>repo.updateElement(conn,id(req.params.id),form,req.adminId));
+    res.status(204).end();
+  }));
+  router.post(root+'/:id/image-versions',upload,handle(async(req,res)=>{
+    const elementId=id(req.params.id);
+    const form=uploadForm(req);
+    const {data,assets}=await processImage(req.file,form);
+    const versionId=await write(conn=>repo.createImageDraft(conn,elementId,data,assets,
+      req.adminId,insertOrReuseAsset));
+    res.status(201).json({elementId,versionId});
+  }));
+
+  router.post(root+'/:id/versions/:versionId/publish',handle(async(req,res)=>{
+    await write(conn=>repo.activate(conn,id(req.params.id),id(req.params.versionId),req.adminId));
+    res.status(204).end();
+  }));
+  router.post(root+'/:id/archive',handle(async(req,res)=>{
+    await write(async conn=>{
+      const element=await repo.getElement(conn,id(req.params.id));
+      if (element.revision!==req.body?.revision) fail(409,'Картка змінилася. Оновіть дані');
+      await repo.archive(conn,element.id,req.adminId);
+    });
+    res.status(204).end();
+  }));
+  router.get(root+'/:id/versions/:versionId/render',handle(async(req,res)=>{
+    const asset=await withConnection(async conn=>readAsset(conn,
+      await repo.renderId(conn,id(req.params.id),id(req.params.versionId))));
+    res.set({'X-Content-Type-Options':'nosniff','Content-Disposition':'inline'})
+      .type(asset.mime).send(asset.bytes);
+  }));
+
+  router.use((err,_req,res,next)=>{
+    if (err instanceof CatalogError)
+      return res.status(err.status).json({message:err.message,code:err.code});
+    if (err instanceof multer.MulterError)
+      return res.status(err.code==='LIMIT_FILE_SIZE'?413:400).json({message:'Некоректне завантаження файлу'});
+    if (err.errorNum===54 || err.errorNum===1)
+      return res.status(409).json({message:'Каталог зайнятий або код уже використано. Оновіть дані'});
+    if (err.errorNum>=20000 && err.errorNum<=20999)
+      return res.status(409).json({message:'Oracle відхилив операцію. Оновіть стан елемента'});
+    next(err);
+  });
+  return router;
+}
+
+module.exports = {makeAdminGraphicsRouter,parseScopes,processImage};
+<<< END FILE
+
+У startup Express підключіть router після JSON middleware й до загального
+обробника помилок. Імпорти нижче відносно api/src/app.cjs:
+  const registration = require('../scripts/graphic-library/oracleRegistration.cjs');
+  const validation = require('../scripts/graphic-library/validateManifest.cjs');
+  const {makePlan} = require('../scripts/graphic-library/registrationPlan.cjs');
+  const manifest = require('../scripts/graphic-library/config/graphicManifest.json');
+  const scopes = require('../scripts/graphic-library/config/registrationScopes.json');
+  const {makeAdminGraphSync} = require('./modules/graphic-library/adminGraphSync.cjs');
+  const {makeAdminGraphicsRouter} = require('./modules/graphic-library/adminGraphicsRouter.cjs');
+  const {readAsset} = require('./modules/graphic-library/imageCatalog.repository.cjs');
+
+  const sync = makeAdminGraphSync({manifest,scopes,...registration,...validation,makePlan});
+  app.use('/api/admin', makeAdminGraphicsRouter({
+    authMiddleware,canAdmin,withConnection,withTransaction,sync,readAsset,
+    lockRegistration:registration.lockRegistration,
+    insertOrReuseAsset:(conn,asset)=>assetRepository.insertOrReuseNeutralAsset(conn,asset)
+  }));
+
+readAsset має бути експортований (див. пакет етапу 4). Для auth за cookie
+застосуйте наявний CSRF guard до POST/PATCH. Для upload використайте
+чинне обмеження паралельності/частоти й узгодьте 10 МіБ плюс multipart
+overhead у reverse proxy. Sharp готує файл до початку транзакції.
+insertOrReuseNeutralAsset виконується на тому ж connection без commit,
+приймає {bytes,mimeType,sha256,fileName} та повертає числовий ID.
+Пакет підтримує PNG/JPEG. PDF/SVG/VSDX за чинним підходом етапу 4
+попередньо конвертуйте в PNG. Оригінали можна зберігати окремою
+операцією згідно з існуючою процедурою етапу 4.
+
+05. MUI • ФОРМА ДОСТУПНОСТІ
+
+>>> FILE frontend/src/features/admin-graphics/GraphicFields.jsx
+'use client';
+
+import {Autocomplete,Button,Checkbox,MenuItem,Stack,TextField,Typography} from '@mui/material';
+
+export const emptyForm = {name:'',code:'',categoryId:'',ownerDepartmentId:'',
+  availability:'NONE',groups:[],width:120,anchorText:'[]',note:''};
+
+const sameId=(a,b)=>String(a.id)===String(b.id);
+
+export function toForm(details) {
+  const {element,scopes}=details;
+  const grouped=new Map();
+  for (const scope of scopes) {
+    const key=scope.schemeTypeId??'';
+    if (!grouped.has(key)) grouped.set(key,{key:String(key),schemeTypeId:key,
+      departmentIds:[],allDepartments:false});
+    const group=grouped.get(key);
+    if (scope.departmentId==null) group.allDepartments=true;
+    else group.departmentIds.push(scope.departmentId);
+  }
+  return {...emptyForm,...element,
+    ownerDepartmentId:element.ownerDepartmentId??'',groups:[...grouped.values()]};
+}
+
+export function packFields(form) {
+  if (form.availability==='RULES' &&
+      form.groups.some(g=>g.allDepartments ? !g.schemeTypeId : !g.departmentIds.length))
+    throw new Error('У кожному правилі виберіть підрозділи або конкретний тип схеми');
+  const scopes=form.availability==='RULES' ? form.groups.flatMap(g=>
+    (g.allDepartments?[null]:g.departmentIds).map(departmentId=>({
+      departmentId,schemeTypeId:g.schemeTypeId||null
+    }))) : [];
+  return {name:form.name,categoryId:form.categoryId,ownerDepartmentId:form.ownerDepartmentId,
+    availability:form.availability,scopes,revision:form.revision};
+}
+
+export function GraphicFields({form,setForm,options,create=false,component=false}) {
+  const set=(key,value)=>setForm(prev=>({...prev,[key]:value}));
+  function changeGroup(key,patch) {
+    setForm(prev=>({...prev,groups:prev.groups.map(g=>g.key===key?{...g,...patch}:g)}));
+  }
+  const pick=(items,value)=>items.find(item=>String(item.id)===String(value))??null;
+  function department(id) {
+    return pick(options.departments,id)??{id,name:'Підрозділ #'+id+' (поза довідником)'};
+  }
+  return <Stack spacing={2}>
+    {create && <TextField required label="Код" value={form.code}
+      onChange={e=>set('code',e.target.value.toUpperCase())}/>}
+    <TextField required label="Назва" value={form.name} onChange={e=>set('name',e.target.value)}/>
+    {component ? <TextField label="Категорія з manifest" value={form.categoryName??''}
+      slotProps={{input:{readOnly:true}}}/> :
+      <Autocomplete options={options.categories} getOptionLabel={x=>x.name}
+        isOptionEqualToValue={sameId} value={pick(options.categories,form.categoryId)}
+        onChange={(_,v)=>set('categoryId',v?.id??'')}
+        renderInput={params=><TextField {...params}
+          label={form.categoryId && !pick(options.categories,form.categoryId)
+            ? 'Категорія неактивна у довіднику' : 'Категорія'}/>}/>}
+    <Autocomplete options={options.departments} getOptionLabel={x=>x.name}
+      isOptionEqualToValue={sameId} value={form.ownerDepartmentId ? department(form.ownerDepartmentId) : null}
+      onChange={(_,v)=>set('ownerDepartmentId',v?.id??'')}
+      renderInput={params=><TextField {...params} label="Підрозділ-власник"/>}/>
+    <TextField select label="Доступність" value={form.availability}
+      onChange={e=>set('availability',e.target.value)}>
+      <MenuItem value="NONE">Приховано від редакторів</MenuItem>
+      <MenuItem value="ALL">Загальна бібліотека</MenuItem>
+      <MenuItem value="RULES">За правилами доступності</MenuItem>
+    </TextField>
+    {form.availability==='RULES' && <>
+      {!form.groups.length && <Typography color="text.secondary">Додайте правило доступності.</Typography>}
+      {form.groups.map(group=><Stack spacing={1} key={group.key}
+        sx={{border:1,borderColor:'divider',borderRadius:1,p:2}}>
+        <TextField select label="Тип схеми" value={group.schemeTypeId}
+          onChange={e=>changeGroup(group.key,{schemeTypeId:e.target.value})}>
+          <MenuItem value="">Усі типи схем</MenuItem>
+          {group.schemeTypeId && !pick(options.schemeTypes,group.schemeTypeId) &&
+            <MenuItem value={group.schemeTypeId}>Тип #{group.schemeTypeId} (поза довідником)</MenuItem>}
+          {options.schemeTypes.map(t=><MenuItem key={t.id} value={t.id}>{t.name}</MenuItem>)}
+        </TextField>
+        <Button size="small" variant={group.allDepartments?'contained':'outlined'}
+          aria-pressed={group.allDepartments}
+          onClick={()=>changeGroup(group.key,{allDepartments:!group.allDepartments})}>
+          Усі підрозділи
+        </Button>
+        {!group.allDepartments && <Autocomplete multiple disableCloseOnSelect
+          options={options.departments} getOptionLabel={x=>x.name}
+          isOptionEqualToValue={sameId}
+          value={group.departmentIds.map(department)}
+          onChange={(_,items)=>changeGroup(group.key,{departmentIds:items.map(x=>x.id)})}
+          renderOption={(props,option,{selected})=>{
+            const {key,...li}=props;
+            return <li key={key} {...li}><Checkbox checked={selected} tabIndex={-1}/>{option.name}</li>;
+          }}
+          renderInput={params=><TextField {...params} label="Доступно підрозділам"/>}/>}
+        <Button color="inherit" onClick={()=>set('groups',form.groups.filter(g=>g.key!==group.key))}>
+          Прибрати правило
+        </Button>
+      </Stack>)}
+      <Button onClick={()=>set('groups',[...form.groups,{
+        key:crypto.randomUUID(),schemeTypeId:'',allDepartments:false,departmentIds:[]
+      }])}>Додати правило</Button>
+    </>}
+  </Stack>;
+}
+<<< END FILE
+
+06. MUI • СТОРІНКИ ТА ДІАЛОГИ
+
+>>> FILE frontend/src/features/admin-graphics/GraphicsAdmin.jsx
+'use client';
+
+import {useEffect,useState} from 'react';
+import Link from 'next/link';
+import {useRouter} from 'next/navigation';
+import {Alert,Box,Button,Card,CardContent,Chip,CircularProgress,Dialog,
+  DialogActions,DialogContent,DialogTitle,MenuItem,Paper,Stack,Table,
+  TableBody,TableCell,TableContainer,TableHead,TableRow,TextField,Typography} from '@mui/material';
+import {adminRequest} from './adminApi';
+import {emptyForm,GraphicFields,packFields,toForm} from './GraphicFields';
+
+const root='/graphics';
+const statuses={ACTIVE:'Активний',DRAFT:'Чернетка',ARCHIVED:'Архівний',
+  PUBLISHED:'Опублікована',RETIRED:'Попередня'};
+const actions={CREATE_ELEMENT:'Новий елемент',CREATE_VERSION_DRAFT:'Нова чернетка',
+  SKIP:'Без змін'};
+
+function useResource(path) {
+  const [state,setState]=useState(null);
+  const [revision,setRevision]=useState(0);
+  useEffect(()=>{
+    if(!path) return;
+    const abort=new AbortController();
+    adminRequest(path,{signal:abort.signal}).then(
+      data=>{if(!abort.signal.aborted) setState({path,revision,data});},
+      error=>{if(!abort.signal.aborted) setState({path,revision,error:error.message});}
+    );
+    return ()=>abort.abort();
+  },[path,revision]);
+  return {...(state?.path===path && state?.revision===revision?state:null),
+    reload:()=>setRevision(n=>n+1)};
+}
+
+function Load({resource}) {
+  return resource.error ? <Alert severity="error"
+    action={<Button onClick={resource.reload}>Повторити</Button>}>{resource.error}</Alert>
+    : <CircularProgress size={26} aria-label="Завантаження"/>;
+}
+
+function Modal({title,onClose,submitLabel,onSubmit,disabled=false,children}) {
+  const [pending,setPending]=useState(false);
+  const [error,setError]=useState('');
+  async function submit(event) {
+    event.preventDefault();
+    if (pending||disabled) return;
+    setPending(true);setError('');
+    try {await onSubmit();onClose();}
+    catch(err) {setError(err.message);}
+    finally {setPending(false);}
+  }
+  return <Dialog open fullWidth maxWidth="sm" onClose={pending?undefined:onClose}>
+    <Box component="form" onSubmit={submit}>
+      <DialogTitle>{title}</DialogTitle>
+      <DialogContent dividers>
+        <Stack spacing={2}>{error&&<Alert severity="error">{error}</Alert>}{children}</Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button disabled={pending} onClick={onClose}>Закрити</Button>
+        {onSubmit && <Button type="submit" variant="contained" disabled={pending||disabled}>
+          {pending?'Збереження…':submitLabel}
+        </Button>}
+      </DialogActions>
+    </Box>
+  </Dialog>;
+}
+
+function SyncDialog({onClose,onSaved}) {
+  const result=useResource(root+'/sync/plan');
+  const plan=result.data;
+  const changed=plan?.plan.filter(row=>['CREATE_ELEMENT','CREATE_VERSION_DRAFT'].includes(row.action));
+  return <Modal title="Синхронізація компонентів" onClose={onClose} submitLabel="Створити чернетки"
+    disabled={!changed?.length || Boolean(plan?.issues.length)}
+    onSubmit={async()=>{
+      const receipt=await adminRequest(root+'/sync/apply',{method:'POST',data:{token:plan.token}});
+      onSaved('Створено чернеток: '+receipt.applied.length);
+    }}>
+    {!plan ? <Load resource={result}/> : <>
+      {plan.issues.map((issue,i)=><Alert key={i} severity="error">{String(issue)}</Alert>)}
+      {plan.warnings.map((warning,i)=><Alert key={i} severity="warning">{String(warning)}</Alert>)}
+      <Typography>Змін до застосування: {changed.length}</Typography>
+      {plan.plan.map((row,i)=><Typography key={row.code+'-'+i} variant="body2">
+        {row.code} · {actions[row.action]??row.action}{row.reason?' · '+row.reason:''}
+      </Typography>)}
+      <Button onClick={result.reload}>Перерахувати план</Button>
+    </>}
+  </Modal>;
+}
+
+function UploadDialog({id,options,onClose,onSaved}) {
+  const [form,setForm]=useState(emptyForm);
+  const [file,setFile]=useState(null);
+  const [url,setUrl]=useState('');
+  useEffect(()=>{
+    if(!file) {setUrl('');return;}
+    const local=URL.createObjectURL(file);
+    setUrl(local);
+    return ()=>URL.revokeObjectURL(local);
+  },[file]);
+  return <Modal title={id?'Нова версія зображення':'Нове зображення'}
+    onClose={onClose} submitLabel="Зберегти чернетку" disabled={!file}
+    onSubmit={async()=>{
+      let anchors;
+      try {anchors=JSON.parse(form.anchorText);} catch {throw new Error('Анкори мають бути у форматі JSON');}
+      const data=new FormData();
+      data.append('data',JSON.stringify({
+        ...(id?{}:{...packFields(form),code:form.code}),width:form.width,anchors,note:form.note
+      }));
+      data.append('file',file);
+      const result=await adminRequest(id?root+'/'+id+'/image-versions':root+'/images',{method:'POST',data});
+      onSaved(result);
+    }}>
+    {!id && <GraphicFields create form={form} setForm={setForm} options={options}/>}
+    <Button component="label" variant="outlined">
+      Обрати PNG або JPEG
+      <input hidden type="file" accept="image/png,image/jpeg"
+        onChange={e=>setFile(e.target.files?.[0]??null)}/>
+    </Button>
+    {file&&<Typography variant="body2">{file.name}</Typography>}
+    {url&&<Box component="img" src={url} alt="Локальне прев’ю"
+      sx={{display:'block',maxWidth:'100%',maxHeight:200,objectFit:'contain'}}/>}
+    <TextField type="number" label="Ширина на схемі" value={form.width}
+      onChange={e=>setForm(p=>({...p,width:e.target.value}))}/>
+    <TextField multiline minRows={2} label="Шаблонні анкори (JSON)" value={form.anchorText}
+      helperText={'Наприклад [{"id":"left","x":0,"y":0.5,"label":"Вхід"}]'}
+      onChange={e=>setForm(p=>({...p,anchorText:e.target.value}))}/>
+    <TextField multiline label="Примітка до версії" value={form.note}
+      onChange={e=>setForm(p=>({...p,note:e.target.value}))}/>
+  </Modal>;
+}
+
+function PreviewDialog({id,version,onClose}) {
+  const [state,setState]=useState({});
+  useEffect(()=>{
+    const abort=new AbortController();
+    let url;
+    adminRequest(root+'/'+id+'/versions/'+version.id+'/render',{blob:true,signal:abort.signal})
+      .then(blob=>{
+        if(abort.signal.aborted) return;
+        url=URL.createObjectURL(blob);setState({url});
+      },err=>{if(!abort.signal.aborted) setState({error:err.message});});
+    return ()=>{abort.abort();if(url) URL.revokeObjectURL(url);};
+  },[id,version.id]);
+  return <Modal title={'Прев’ю версії '+version.versionNumber} onClose={onClose}>
+    {state.error ? <Alert severity="error">{state.error}</Alert> :
+      state.url ? <Box component="img" src={state.url} alt="Прев’ю бібліотечного зображення"
+        sx={{maxWidth:'100%',maxHeight:420,objectFit:'contain'}}/> : <CircularProgress size={24}/>}
+  </Modal>;
+}
+
+const emptyQuery={search:'',type:'',status:'',departmentId:'',categoryId:''};
+export function GraphicsList() {
+  const router=useRouter();
+  const opts=useResource(root+'/options');
+  const [form,setForm]=useState(emptyQuery);
+  const [query,setQuery]=useState(emptyQuery);
+  const [cursors,setCursors]=useState([0]);
+  const [dialog,setDialog]=useState('');
+  const [notice,setNotice]=useState('');
+  const data=useResource(root+'?'+new URLSearchParams({...query,afterId:cursors.at(-1)}));
+  function field(key,value) {setForm(prev=>({...prev,[key]:value}));}
+  return <Stack spacing={2}>
+    <Typography variant="h4" component="h1">Бібліотека графічних елементів</Typography>
+    <Stack direction="row" gap={1} flexWrap="wrap">
+      <Button variant="outlined" onClick={()=>setDialog('sync')}>Синхронізувати компоненти</Button>
+      <Button variant="contained" disabled={!opts.data} onClick={()=>setDialog('upload')}>Завантажити зображення</Button>
+    </Stack>
+    {opts.error&&<Load resource={opts}/>}
+    {notice&&<Alert severity="success" onClose={()=>setNotice('')}>{notice}</Alert>}
+    <Stack component="form" direction="row" gap={1} flexWrap="wrap"
+      onSubmit={e=>{e.preventDefault();setQuery(form);setCursors([0]);}}>
+      <TextField size="small" label="Назва або код" value={form.search}
+        onChange={e=>field('search',e.target.value)}/>
+      <TextField select size="small" label="Тип" sx={{minWidth:155}} value={form.type}
+        onChange={e=>field('type',e.target.value)}>
+        <MenuItem value="">Усі типи</MenuItem><MenuItem value="COMPONENT">Компоненти</MenuItem>
+        <MenuItem value="IMAGE">Зображення</MenuItem>
+      </TextField>
+      <TextField select size="small" label="Статус" sx={{minWidth:145}} value={form.status}
+        onChange={e=>field('status',e.target.value)}>
+        <MenuItem value="">Усі статуси</MenuItem>
+        {['ACTIVE','DRAFT','ARCHIVED'].map(s=><MenuItem key={s} value={s}>{statuses[s]}</MenuItem>)}
+      </TextField>
+      <TextField select size="small" label="Підрозділ" sx={{minWidth:170}} value={form.departmentId}
+        onChange={e=>field('departmentId',e.target.value)} disabled={!opts.data}>
+        <MenuItem value="">Усі підрозділи</MenuItem>
+        {opts.data?.departments.map(d=><MenuItem key={d.id} value={d.id}>{d.name}</MenuItem>)}
+      </TextField>
+      <TextField select size="small" label="Категорія" sx={{minWidth:170}} value={form.categoryId}
+        onChange={e=>field('categoryId',e.target.value)} disabled={!opts.data}>
+        <MenuItem value="">Усі категорії</MenuItem>
+        {opts.data?.categories.map(c=><MenuItem key={c.id} value={c.id}>{c.name}</MenuItem>)}
+      </TextField>
+      <Button type="submit">Застосувати</Button>
+      <Button onClick={()=>{setForm(emptyQuery);setQuery(emptyQuery);setCursors([0]);data.reload();}}>Скинути</Button>
+    </Stack>
+    {!data.data ? <Load resource={data}/> :
+      <TableContainer component={Paper} variant="outlined">
+        <Table size="small" aria-label="Каталог графічних елементів">
+          <TableHead><TableRow>
+            {['Назва і код','Тип','Категорія','Доступність','Статус','Поточна версія']
+              .map(label=><TableCell key={label}>{label}</TableCell>)}
+          </TableRow></TableHead>
+          <TableBody>
+            {data.data.items.map(item=><TableRow key={item.id} hover>
+              <TableCell><Button component={Link} href={ '/admin/graphics/'+item.id}
+                sx={{textTransform:'none',px:0}}>{item.name}</Button>
+                <Typography variant="caption" display="block">{item.code}</Typography>
+              </TableCell>
+              <TableCell>{item.renderType==='IMAGE'?'Зображення':'Компонент'}</TableCell>
+              <TableCell>{item.categoryName}</TableCell>
+              <TableCell>{{ALL:'Загальна',RULES:'За правилами',NONE:'Приховано'}[item.availability]}</TableCell>
+              <TableCell><Chip size="small" label={statuses[item.status]??item.status}/></TableCell>
+              <TableCell>{item.publishedVersion??'—'}</TableCell>
+            </TableRow>)}
+            {!data.data.items.length&&<TableRow><TableCell colSpan={6}>Елементів не знайдено</TableCell></TableRow>}
+          </TableBody>
+        </Table>
+      </TableContainer>}
+    <Stack direction="row" spacing={1}>
+      <Button disabled={cursors.length<2} onClick={()=>setCursors(p=>p.slice(0,-1))}>Попередня</Button>
+      <Button disabled={data.data?.next==null}
+        onClick={()=>setCursors(p=>[...p,data.data.next])}>Наступна</Button>
+    </Stack>
+    {dialog==='sync'&&<SyncDialog onClose={()=>setDialog('')} onSaved={message=>{
+      setNotice(message);setCursors([0]);data.reload();
+    }}/>}
+    {dialog==='upload'&&opts.data&&<UploadDialog options={opts.data} onClose={()=>setDialog('')}
+      onSaved={result=>router.push('/admin/graphics/'+result.elementId)}/>}
+  </Stack>;
+}
+
+function MetadataEditor({details,options,onSaved}) {
+  const [form,setForm]=useState(()=>toForm(details));
+  const [pending,setPending]=useState(false);
+  const [error,setError]=useState('');
+  async function submit(e) {
+    e.preventDefault();setPending(true);setError('');
+    try {
+      await adminRequest(root+'/'+details.element.id,{method:'PATCH',data:packFields(form)});
+      onSaved('Налаштування збережено');
+    } catch(err) {setError(err.message);}
+    finally {setPending(false);}
+  }
+  return <Box component="form" onSubmit={submit}>
+    <Stack spacing={2}>
+      {error&&<Alert severity="error">{error}</Alert>}
+      <GraphicFields form={form} setForm={setForm} options={options}
+        component={details.element.renderType==='COMPONENT'}/>
+      <Box><Button type="submit" variant="contained" disabled={pending}>
+        Зберегти налаштування
+      </Button></Box>
+    </Stack>
+  </Box>;
+}
+
+export function GraphicDetails({id}) {
+  const item=useResource(root+'/'+encodeURIComponent(id));
+  const options=useResource(root+'/options');
+  const [dialog,setDialog]=useState(null);
+  const [notice,setNotice]=useState('');
+  const close=()=>setDialog(null);
+  function saved(message) {setNotice(message);item.reload();}
+  if (!item.data) return <Load resource={item}/>;
+  const {element,versions,scopes}=item.data;
+  const archived=element.status==='ARCHIVED';
+  return <Stack spacing={2}>
+    <Box><Button component={Link} href="/admin/graphics">До бібліотеки</Button></Box>
+    <Typography variant="h4" component="h1">{element.name}</Typography>
+    <Typography color="text.secondary">{element.code} · {statuses[element.status]} · {element.categoryName}</Typography>
+    {notice&&<Alert severity="success" onClose={()=>setNotice('')}>{notice}</Alert>}
+    <Stack direction="row" gap={1} flexWrap="wrap">
+      <Button onClick={item.reload}>Оновити картку</Button>
+      {!archived&&element.renderType==='IMAGE'&&<Button variant="outlined"
+        onClick={()=>setDialog({kind:'upload'})}>Додати версію</Button>}
+      {!archived&&<Button color="warning" onClick={()=>setDialog({kind:'archive'})}>Архівувати</Button>}
+    </Stack>
+    <Card variant="outlined"><CardContent>
+      <Typography variant="h6" sx={{mb:2}}>Основне та доступність</Typography>
+      {archived ? <Stack spacing={1}>
+        <Typography>Архівовано. Записів доступності: {scopes.length}.</Typography>
+        {scopes.map(s=><Typography key={s.departmentId+'/'+s.schemeTypeId} variant="body2">
+          {options.data?.departments.find(d=>d.id===s.departmentId)?.name ??
+            (s.departmentId==null?'Усі підрозділи':'Підрозділ #'+s.departmentId)}
+          {' · '}
+          {options.data?.schemeTypes.find(t=>t.id===s.schemeTypeId)?.name ??
+            (s.schemeTypeId==null?'Усі типи':'Тип #'+s.schemeTypeId)}
+        </Typography>)}
+      </Stack> : options.data ?
+        <MetadataEditor key={element.revision} details={item.data} options={options.data} onSaved={saved}/>
+        : <Load resource={options}/>}
+    </CardContent></Card>
+    <Typography variant="h6">Версії</Typography>
+    {!archived&&element.availability==='NONE'&&versions.some(v=>v.status==='DRAFT')&&
+      <Alert severity="info">Для публікації спочатку збережіть доступність елемента.</Alert>}
+    <TableContainer component={Paper} variant="outlined">
+      <Table size="small" aria-label="Версії графічного елемента">
+        <TableHead><TableRow>{['Версія','Статус','Створено','Рендерер','Розмір','Примітка','Дії']
+          .map(text=><TableCell key={text}>{text}</TableCell>)}</TableRow></TableHead>
+        <TableBody>{versions.map(v=><TableRow key={v.id}>
+          <TableCell>{v.versionNumber}</TableCell><TableCell>{statuses[v.status]??v.status}</TableCell>
+          <TableCell>{v.createdAt}</TableCell>
+          <TableCell>{v.rendererKey??'—'}</TableCell>
+          <TableCell>{v.width} × {v.height}</TableCell><TableCell>{v.changeNote??'—'}</TableCell>
+          <TableCell><Stack direction="row" gap={1} flexWrap="wrap">
+            {Boolean(v.hasRender)&&<Button onClick={()=>setDialog({kind:'preview',v})}>Прев’ю</Button>}
+            {!archived&&v.status==='DRAFT'&&v.versionNumber>(element.publishedVersion??0)&&
+              <Button disabled={element.availability==='NONE'} onClick={()=>setDialog({kind:'publish',v})}>Опублікувати</Button>}
+          </Stack></TableCell>
+        </TableRow>)}
+        {!versions.length&&<TableRow><TableCell colSpan={7}>Версій ще немає</TableCell></TableRow>}
+        </TableBody>
+      </Table>
+    </TableContainer>
+    {dialog?.kind==='upload'&&<UploadDialog id={id} onClose={close}
+      onSaved={()=>saved('Чернетку версії створено')}/>}
+    {dialog?.kind==='preview'&&<PreviewDialog id={id} version={dialog.v} onClose={close}/>}
+    {dialog?.kind==='publish'&&<Modal title={'Публікація версії '+dialog.v.versionNumber}
+      submitLabel="Опублікувати" onClose={close} onSubmit={async()=>{
+        await adminRequest(root+'/'+id+'/versions/'+dialog.v.id+'/publish',{method:'POST'});
+        saved('Версію опубліковано');
+      }}>
+      <Typography>Версія стане поточною. Збережені схеми продовжать використовувати свої версії.</Typography>
+    </Modal>}
+    {dialog?.kind==='archive'&&<Modal title="Архівування елемента" submitLabel="Архівувати"
+      onClose={close} onSubmit={async()=>{
+        await adminRequest(root+'/'+id+'/archive',{method:'POST',data:{revision:element.revision}});
+        saved('Елемент архівовано');
+      }}>
+      <Typography>«{element.name}» зникне з каталогу редактора. Версії та ресурси залишаться доступними для збережених схем.</Typography>
+    </Modal>}
+  </Stack>;
+}
+<<< END FILE
+
+07. ПЕРЕВІРКА В ТЕСТОВОМУ СЕРЕДОВИЩІ
+
+1. Перевірте GET /api/admin/session для адміністратора, редактора й
+   неавторизованого користувача. Перевірте прямий URL /admin/graphics.
+2. Переконайтеся, що /admin переадресовує на /admin/access. Друга
+   вкладка відкриває каталог. Перевірте мобільне Drawer меню.
+3. Запустіть план синхронізації без запису, застосуйте, повторіть.
+   Має створитися одна чернетка для кожного нового компонента.
+   При зміні плану між preview та apply API повертає 409.
+4. Завантажте PNG/JPEG. Перевірте RENDER і THUMBNAIL, версію DRAFT
+   та відсутність елемента в редакторському каталозі до публікації.
+   У варіанті з помилкою вставки ресурсу транзакція відкочується цілком.
+5. Задайте два підрозділи та один тип схеми. Перевірте дві строки
+   GRAPH_ELEMENT_SCOPE і видимість редактора з потрібним контекстом.
+   Окремо перевірте режим «Приховано від редакторів».
+6. Опублікуйте v1, створіть образ на схемі, збережіть схему. Створіть
+   v2 із новим файлом, опублікуйте, відкрийте стару схему з v1.
+7. Архівуйте елемент. Стара схема відображає свій RENDER, у каталозі
+   редактора елемент відсутній. Рядки історії та BLOB збережено.
+8. Перевірте повторні кліки, запити двох адмінів, протермінований
+   токен, відхилення файлу іншого формату та 10 МіБ ліміт.
+9. Для майбутнього розділу додайте маршрут під /admin та рядок у
+   sections. З окремими дозволами додайте permissions до /session та
+   серверну перевірку на API відповідного розділу.
+
+SQL і Next.js потребують перевірки у фактичному проєкті.
+КІНЕЦЬ ПАКЕТА
