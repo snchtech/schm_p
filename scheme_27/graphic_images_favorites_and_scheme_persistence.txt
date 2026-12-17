@@ -1,0 +1,421 @@
+АЛЬБОМ СХЕМ
+Обране та збереження бібліотечного зображення у складі схеми
+Скорочена редакція пакета етапу 4. JavaScript, Express, Oracle, Next.js і Konva.
+
+1. Модель та точки підключення
+
+GRAPH_USER_FAVORITE (user_id, element_id) — персональне обране.
+DOC_OBJECT — той самий запис NODE, який уже створює save nodes.
+  graph_element_version_id — FK конкретної версії бібліотеки з етапу 1.
+DOC_OBJECT_ATTRIBUTE — атрибут IMAGE_META для цього DOC_OBJECT.
+  Приклад JSON: {"type":"imported-graphic","catalogElementId":42,
+  "assetId":123,"graphElementCode":"FILTER","graphElementVersionNumber":1}
+GRAPH_ELEMENT_ASSETS — зв'язок версії з ресурсом ролі RENDER.
+GRAPH_ASSETS — байти зображення. Імена ключів та BLOB-колонок
+  звірте з чинним репозиторієм файлів.
+
+Тип на фронті взято з вкладеного пакета: imported-graphic.
+В Oracle object_type лишається NODE, підтип читається з IMAGE_META.
+Геометрія, поворот, дзеркало й анкори йдуть чинним шляхом збереження.
+Один екземпляр вузла використовує той самий node.id до та після reload.
+При кількох вставках кожна має власний node.id, а бібліотечний FK спільний.
+
+2. Обране: GET / PUT / DELETE
+
+Додайте GET /api/schemes/:schemeId/graphic-favorites.
+У наявних PUT/DELETE використовуйте ті самі шляхи з /:elementId.
+Віддаємо масив ID логічних елементів. UI позначає зірки у вже
+завантаженому каталозі, а фільтр «Обране» показує перетин цього
+каталогу та масиву ID. Вибір нової версії зберігає позначку.
+Передбачається PK/UNIQUE (user_id, element_id) із етапу 1.
+
+>>> FILE api/src/modules/graphic-library/favorites.cjs
+const express = require('express');
+const db = require('oracledb');
+const {integer, CatalogError} = require('./catalog.errors.cjs');
+
+async function listFavoriteIds(conn, userId) {
+  const result = await conn.execute(
+    'SELECT element_id FROM graph_user_favorite WHERE user_id=:userId',
+    {userId}, {outFormat: db.OUT_FORMAT_ARRAY}
+  );
+  return result.rows.map(([elementId]) => elementId);
+}
+
+async function putFavorite(conn, userId, elementId) {
+  try {
+    await conn.execute(`
+      MERGE INTO graph_user_favorite f
+      USING (SELECT :userId user_id, :elementId element_id FROM dual) s
+      ON (f.user_id=s.user_id AND f.element_id=s.element_id)
+      WHEN NOT MATCHED THEN INSERT(user_id,element_id,sort_order)
+      VALUES(s.user_id,s.element_id,100)
+    `, {userId, elementId});
+  } catch (error) {
+    if (error.errorNum !== 1) throw error;
+    const result = await conn.execute(`
+      SELECT 1 FROM graph_user_favorite
+      WHERE user_id=:userId AND element_id=:elementId
+    `, {userId, elementId});
+    if (!result.rows.length) throw error;
+  }
+}
+
+function createFavoritesRouter({authMiddleware, withConnection, withTransaction,
+  resolveEditContext, canSelectElement}) {
+  const router = express.Router();
+  const path = '/:schemeId/graphic-favorites';
+  const route = handler => (req, res, next) => {
+    res.set('Cache-Control', 'private, no-store');
+    Promise.resolve().then(() => handler(req, res)).catch(next);
+  };
+
+  router.get(path, authMiddleware, route(async (req, res) => {
+    const schemeId = integer(req.params.schemeId, 'schemeId');
+    const ids = await withConnection(async conn => {
+      const ctx = await resolveEditContext(conn, req.user, schemeId);
+      return listFavoriteIds(conn, ctx.userId);
+    });
+    res.json({elementIds: ids});
+  }));
+
+  for (const method of ['put', 'delete']) {
+    router[method](path+'/:elementId', authMiddleware, route(async (req, res) => {
+      const schemeId = integer(req.params.schemeId, 'schemeId');
+      const elementId = integer(req.params.elementId, 'elementId');
+      await withTransaction(async conn => {
+        const ctx = await resolveEditContext(conn, req.user, schemeId);
+        if (method === 'put') {
+          if (!await canSelectElement(conn, ctx, elementId)) {
+            throw new CatalogError(404, 'ELEMENT_NOT_FOUND', 'Елемент недоступний');
+          }
+          await putFavorite(conn, ctx.userId, elementId);
+        } else {
+          await conn.execute(`DELETE FROM graph_user_favorite
+            WHERE user_id=:userId AND element_id=:elementId`,
+          {userId: ctx.userId, elementId});
+        }
+      });
+      res.status(204).end();
+    }));
+  }
+  return router;
+}
+
+module.exports = {createFavoritesRouter};
+<<< END FILE
+
+Mount: app.use('/api/schemes', createFavoritesRouter({...dependencies})).
+canSelectElement(conn,ctx,id) — чинний SQL каталогу: ACTIVE/PUBLISHED,
+permissions, scopes підрозділу та типу схеми для element_id. У вкладеному
+пакеті це canFavorite; експортуйте його з repository або використайте
+наявний еквівалент. Якщо router PUT/DELETE вже підключений, додайте до
+нього лише GET та залиште один обробник кожного маршруту.
+CatalogError обробляється наявним Express middleware (status, code).
+withTransaction має commit/rollback, withConnection закриває connection.
+
+>>> FILE frontend/src/features/graphic-favorites/useGraphicFavorites.js
+'use client';
+import {useEffect, useRef, useState} from 'react';
+
+export function useGraphicFavorites({schemeId, sessionKey, authenticatedFetch}) {
+  const context = JSON.stringify([sessionKey, schemeId]);
+  const root = '/api/schemes/'+encodeURIComponent(schemeId)+'/graphic-favorites';
+  const [state, setState] = useState(null);
+  const [refresh, setRefresh] = useState(0);
+  const active = useRef(null);
+
+  useEffect(() => {
+    if (!schemeId || sessionKey == null) return;
+    const abort = new AbortController();
+    const scope = {context, abort, pending: new Set()};
+    active.current = scope;
+    setState({context, ids: null, error: null});
+    (async () => {
+      const response = await authenticatedFetch(root, {signal: abort.signal, cache:'no-store'});
+      if (!response.ok) throw new Error('Не вдалося завантажити обране');
+      const {elementIds} = await response.json();
+      if (active.current === scope) setState({context, ids: new Set(elementIds), error:null});
+    })().catch(error => {
+      if (active.current === scope) setState({context, ids:null, error:error.message});
+    });
+    return () => {
+      active.current = null;
+      abort.abort();
+    };
+  }, [context, root, schemeId, sessionKey, refresh, authenticatedFetch]);
+
+  const current = state?.context === context ? state : null;
+
+  async function toggle(elementId) {
+    const scope = active.current;
+    if (!current?.ids || scope?.context !== context || scope.pending.has(elementId)) return;
+    const next = !current.ids.has(elementId);
+    scope.pending.add(elementId);
+    try {
+      const response = await authenticatedFetch(root+'/'+encodeURIComponent(elementId), {
+        method: next ? 'PUT' : 'DELETE', signal: scope.abort.signal
+      });
+      if (!response.ok) throw new Error('Не вдалося змінити обране');
+      if (active.current === scope) setState(previous => {
+        const ids = new Set(previous.ids);
+        if (next) ids.add(elementId);
+        else ids.delete(elementId);
+        return {context, ids, error:null};
+      });
+    } catch (error) {
+      if (active.current === scope) setState(previous => ({...previous, error:error.message}));
+    } finally {
+      scope.pending.delete(elementId);
+    }
+  }
+
+  return {ids:current?.ids, error:current?.error, toggle, reload:()=>setRefresh(n=>n+1)};
+}
+<<< END FILE
+
+У чинній панелі інструментів або діалозі каталогу:
+  const favorites = useGraphicFavorites({schemeId,sessionKey,authenticatedFetch});
+  const visible = onlyFavorites ? items.filter(i=>favorites.ids?.has(i.id)) : items;
+
+  <IconButton aria-label="Обране" aria-pressed={favorites.ids?.has(item.id) ?? false}
+    disabled={!favorites.ids} onClick={event=>{
+      event.stopPropagation();
+      favorites.toggle(item.id);
+    }}>
+    {favorites.ids?.has(item.id) ? <StarIcon/> : <StarBorderIcon/>}
+  </IconButton>
+
+item.id тут є GRAPH_ELEMENT.ID; якщо в DTO поле elementId, використайте
+його і для фільтра, і для toggle. Розмістіть IconButton поряд з кнопкою
+вставки, щоб кнопки не вкладались. Показуйте favorites.error через Alert
+і підключіть favorites.reload до «Повторити». sessionKey — стабільний
+ID auth-сесії, authenticatedFetch — стабільна функція повернення Response.
+
+3. Вставка та snapshot
+
+У чинному insertGraphic після створення даних вузла допишіть поля:
+
+  node.type = 'imported-graphic';
+  node.catalogElementId = item.id;
+  node.graphElementVersionId = item.versionId;
+  node.graphElementVersionNumber = item.versionNumber;
+  node.graphElementCode = item.code;
+  node.assetId = item.assetId;
+
+Зіставте назви з DTO вашого каталогу. versionId є PK запису версії,
+versionNumber — номер редакції, assetId — PK GRAPH_ASSETS.
+Для вже розміщеного зображення зберігайте початковий комплект ID.
+Для старих записів без versionId знайдіть точну відповідність
+elementId + assetId перед збереженням. Якщо відповідність неоднозначна,
+використайте явну таблицю відповідностей старих вузлів.
+
+>>> FILE shared/imageNodeMeta.js
+export const IMAGE_NODE_TYPE = 'imported-graphic';
+
+export function imageNodeMeta(node) {
+  const {catalogElementId, graphElementVersionId, graphElementVersionNumber,
+    graphElementCode, assetId} = node;
+  const ids = [catalogElementId, graphElementVersionId, graphElementVersionNumber, assetId];
+  if (!ids.every(value => Number.isSafeInteger(value) && value > 0) ||
+      typeof graphElementCode !== 'string' || !/^[A-Z0-9_]+$/.test(graphElementCode)) {
+    throw new Error('Вузол зображення має неповне посилання на бібліотеку');
+  }
+  return {type: IMAGE_NODE_TYPE, catalogElementId, graphElementVersionId,
+    graphElementVersionNumber, graphElementCode, assetId};
+}
+<<< END FILE
+
+Помістіть shared модуль у зручне місце frontend/API. Якщо Express працює
+на CommonJS, приберіть export та додайте module.exports =
+{IMAGE_NODE_TYPE, imageNodeMeta}. У прикладах нижче адаптуйте імпорт.
+
+У наявному prepareSnapshot на місці серіалізації одного вузла:
+
+  const base = serializeExistingNode(node);
+  return node.type === IMAGE_NODE_TYPE ? {...base, ...imageNodeMeta(node)} : base;
+
+serializeExistingNode — наявний whitelist геометрії та полів вузла.
+Для image branch у whitelist включіть x,y,width,height,rotation,
+mirrorX,mirrorY та інші поля, які вже використовує ваш ImageElement.
+Зберігайте звичайний порядок nodes і формат масиву або словника.
+Blob, HTMLImageElement, object URL та Konva refs зберігайте в runtime.
+Анкори залишаються зі своїми ID в чинній структурі snapshot.
+
+4. Збереження схеми: розширити поточний save nodes
+
+Працюйте в чинній транзакції save і з ID цільової версії документа.
+Уже наявний серверний baseline — snapshot цієї схеми, з якого
+почалося редагування, після перевірки lock/revision.
+Для нового image або зміненого посилання перевіряйте, що версія є
+доступним IMAGE і RENDER у ній має той самий assetId. Для незмінного
+історичного вузла використовуйте перевірене посилання з baseline.
+
+>>> FILE api/src/modules/graphic-library/imagePersistence.cjs
+const {CatalogError} = require('./catalog.errors.cjs');
+const {IMAGE_NODE_TYPE, imageNodeMeta} = require('./imageNodeMeta.cjs');
+
+async function prepareImageIndex({conn, ctx, nodes, baselineNodes, currentImage}) {
+  const before = new Map(baselineNodes.map(n => [n.id, n]));
+  const metadata = new Map();
+  const checked = new Map();
+
+  for (const node of nodes) {
+    if (node.type !== IMAGE_NODE_TYPE) continue;
+    let meta;
+    try { meta = imageNodeMeta(node); }
+    catch (error) { throw new CatalogError(400, 'IMAGE_METADATA', error.message); }
+
+    const old = before.get(node.id);
+    const unchanged = old?.type === IMAGE_NODE_TYPE &&
+      Object.keys(meta).every(key => old[key] === meta[key]);
+    if (!unchanged) {
+      const versionId = meta.graphElementVersionId;
+      if (!checked.has(versionId)) {
+        checked.set(versionId, await currentImage(conn, ctx, versionId));
+      }
+      const row = checked.get(versionId);
+      if (!row || row.ELEMENT_ID !== meta.catalogElementId ||
+          row.RENDER_ASSET_ID !== meta.assetId || row.CODE !== meta.graphElementCode ||
+          row.VERSION_NUMBER !== meta.graphElementVersionNumber) {
+        throw new CatalogError(409, 'IMAGE_REFERENCE', 'Версія зображення недоступна');
+      }
+    }
+    metadata.set(node.id, meta);
+  }
+  return metadata;
+}
+
+module.exports = {prepareImageIndex};
+<<< END FILE
+
+currentImage — перевірка із прикріпленого пакета. У вашому варіанті
+JOIN для RENDER веде на GRAPH_ELEMENT_ASSETS, а BLOB читається з GRAPH_ASSETS.
+У SELECT поверніть ELEMENT_ID, RENDER_ASSET_ID, CODE, VERSION_NUMBER.
+Якщо GRAPH_CATALOG_V уже повертає ці поля з актуальних таблиць,
+перевірку можна виконати через наявний view + правила доступності.
+
+У чинному save service:
+  const metadata = await prepareImageIndex({
+    conn, ctx, nodes, baselineNodes, currentImage
+  });
+  // Якщо є guard компонентів з етапу 3, викличте його для non-image nodes.
+  // При дозволеній зміні типу існуючого node адаптуйте перевірку
+  // baseline і очистку атрибутів до правил вашого редактора.
+  // Далі ваш наявний запис snapshot та nodes у цій же транзакції.
+
+У чинному mapper DOC_OBJECT додайте до DTO:
+  graphElementVersionId: metadata.get(node.id)?.graphElementVersionId
+    ?? existingGraphVersionIdForNode(node) ?? null
+
+Збережіть наявне джерело versionId для решти бібліотечних компонентів.
+У чинному MERGE/UPDATE DOC_OBJECT прив'яжіть це поле в обох гілках
+(INSERT та UPDATE) як NUMBER. Якщо FK з етапу 1 уже пишеться, достатньо
+передати фактичне значення для image node. Для вже створеного NODE
+використовуйте його первинний docObjectId з вашого upsert/map.
+
+До наявного батчу DOC_OBJECT_ATTRIBUTE додайте:
+  const meta = metadata.get(node.id);
+  if (meta) {
+    attributes.push({
+      docObjectId,
+      code: 'IMAGE_META',
+      valueJson: JSON.stringify({
+        type: meta.type,
+        catalogElementId: meta.catalogElementId,
+        assetId: meta.assetId,
+        graphElementCode: meta.graphElementCode,
+        graphElementVersionNumber: meta.graphElementVersionNumber
+      })
+    });
+  }
+
+Приклад DML лише якщо потрібен адаптер до чинного EAV repository:
+
+MERGE INTO doc_object_attribute a
+USING (SELECT :docObjectId doc_object_id, 'IMAGE_META' attribute_code FROM dual) s
+ON (a.doc_object_id=s.doc_object_id AND a.attribute_code=s.attribute_code)
+WHEN MATCHED THEN UPDATE SET a.value_json=TO_CLOB(:valueJson)
+WHEN NOT MATCHED THEN INSERT (doc_object_id,attribute_code,value_json)
+VALUES (s.doc_object_id,s.attribute_code,TO_CLOB(:valueJson));
+
+Якщо EAV має словник кодів, зареєструйте IMAGE_META в ньому та
+передавайте attribute_type_id і наявну CLOB-колонку. Потрібна
+унікальність об'єкт + код атрибута. Ваш чинний diff/delete прибирає
+IMAGE_META при вилученні вузла. Якщо дозволено заміну його типу зі
+збереженням UUID, при такій заміні приберіть IMAGE_META явно.
+Для схеми, яка індексується лише при APPROVE, використайте цей mapper
+під час побудови індексу у чинній транзакції APPROVE, а перевірку
+нових посилань та JSON snapshot виконайте вже на draft save.
+
+5. Відкриття схеми і відмальовування
+
+Якщо відкриття йде через snapshot, поверніть nodes як завжди.
+У restoreSnapshot або hydrateCanvas збережіть image metadata:
+
+  const nodes = snapshot.nodes.map(raw => {
+    const base = restoreExistingNode(raw);
+    return raw.type === IMAGE_NODE_TYPE ? {...base, ...imageNodeMeta(raw)} : base;
+  });
+
+Якщо читання йде з індексу, відновіть ці самі поля з атрибута і FK:
+
+  const meta = JSON.parse(imageMetaJson); // CLOB попередньо зчитати як string
+  const imageNode = {
+    ...baseNode,
+    ...imageNodeMeta({...meta, graphElementVersionId: row.GRAPH_ELEMENT_VERSION_ID})
+  };
+
+Спочатку відновіть вузли та анкори, потім підключення. Покладіть
+відновлені nodes у чинний useCanvasStore. У NodeLayer перед гілкою
+звичайних фігур використайте той самий компонент, що малює вставку:
+
+  if (node.type === IMAGE_NODE_TYPE) {
+    return <ImageElement key={node.id} node={node}
+      schemeId={schemeId} docVersionId={openedDocVersionId}/>;
+  }
+
+Для вузла з відкритої схеми ImageElement отримує RENDER через
+авторизований запит за docVersionId і graphElementVersionId. Для
+щойно вставленого вузла використовується чинний preview loader.
+Уточніть параметри вашого ImageElement; наведено приклад контракту.
+Якщо loader працює тільки через URL каталогу, додайте до нього
+saved-гілку з таким контрактом:
+
+GET /api/schemes/:schemeId/versions/:docVersionId/graphic-versions/:versionId/render
+
+На сервері перевірте право читати саме версію документа та наявність
+цього graphElementVersionId серед її збережених image nodes (snapshot
+або DOC_OBJECT, якщо версія індексована). Далі оберіть RENDER:
+
+SELECT a.mime_type, a.file_blob
+FROM graph_element_assets ga
+JOIN graph_assets a ON a.id=ga.asset_id
+WHERE ga.element_version_id=:versionId AND ga.asset_role='RENDER';
+
+Підставте ваші назви FK та BLOB/MIME колонок. Використайте робочий
+BLOB reader із завантаження каталогу і видайте байти з Content-Type.
+Для відкритого документа дозволяється його історична версія. Після
+збереження оновіть docVersionId та baseline з відповіді save API.
+
+Для чинного React loader достатньо:
+  const r = await authenticatedFetch(savedRenderUrl, {signal});
+  if (!r.ok) throw new Error('Ресурс зображення недоступний');
+  const blob = await r.blob();
+  // Чинний decode -> Konva.Image. Для createObjectURL звільніть URL
+  // після використання або у cleanup. Використовуйте AbortController.
+
+За помилки завантаження використайте наявний placeholder у тій же
+геометрії. Старий renderer має продовжити працювати для вузлів попереднього
+формату через чинний legacy branch, якщо такі схеми вже існують.
+
+6. Перевірка інтеграції
+
+• Позначити елемент зіркою, оновити сторінку, зняти зірку та повторити
+  під іншим користувачем. Нову версію видно з тією самою позначкою.
+• Додати однакове зображення двічі. Зберегти схему та перевірити два
+  різні DOC_OBJECT з однаковим graph_element_version_id і IMAGE_META.
+• Відкрити схему після reload. Перевірити позицію, поворот та анкори.
+• Опублікувати нову версію елемента. Стара схема використовує свій RENDER.
+• Перевірити відмову save при підміні assetId та відмову видачі BLOB
+  користувачеві без права на конкретну версію документа.
