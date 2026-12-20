@@ -1,0 +1,821 @@
+**Так, попередньо запропонована система доступів сумісна з архітектурою з останнього повідомлення.** Фактично останній підхід є продовженням попередньої розробки, але з акцентом на мінімізацію змін у Next.js, Konva та `canvasController`.
+
+Повністю переробляти таблиці Oracle, систему видачі ролей та middleware API не потрібно. Однак є кілька моментів, які потрібно узгодити, щоб усі раніше підготовлені пакети працювали як єдина система, а не як окремі реалізації.
+
+## **1. Результат перевірки попередніх пакетів**
+
+Я переглянув безпосередньо вміст чотирьох раніше сформованих TXT-файлів. Виявив декілька розбіжностей на рівні SQL, назв дозволів та реалізації frontend store.
+
+| Раніше підготовлений пакет                       | Що з ним робити                                                              |
+| ------------------------------------------------ | ---------------------------------------------------------------------------- |
+| `oracle21_access_model_v2.txt`                   | Залишити за основу структури БД, внести невеликі доповнення                  |
+| `admin_roles_v2_oracle21_implementation.txt`     | Залишити, виправити SQL та розширити функціональні ролі                      |
+| `minimal_api_access_express_oracle21.txt`        | Залишити архітектуру, виправити назви колонок та доповнити endpoint дозволів |
+| `access_implementation_package_nextjs_konva.txt` | Частково оновити frontend-модуль доступів                                    |
+| Код з останнього повідомлення                    | Використати як основу інтеграції з UI та `canvasController`                  |
+
+Тобто **архітектурно пакети сумісні, але на рівні конкретного коду ще не повністю узгоджені**.
+
+## **2. Структура Oracle 21 — що залишити**
+
+У пакеті `oracle21_access_model_v2.txt` вже передбачені всі необхідні таблиці.
+
+Спрощена логічна модель. SCOPE_ID є поліморфним посиланням, а не прямим зовнішнім ключем на ACCESS_ORG_UNIT.
+
+Структура вже підтримує:
+
+- декілька ролей одного користувача;
+- функціональні ролі;
+- обмеження за цехом та unit;
+- обмеження за типом схеми;
+- глобальний перегляд із локальним редагуванням;
+- тимчасові призначення;
+- відкликання ролей та аудит.
+
+Нові таблиці для розмежування режимів перегляду та редагування створювати не потрібно. Режим — це стан інтерфейсу, а не роль у БД.
+
+## **3. Перша розбіжність — назви permissions**
+
+Це основна проблема, яку виявив при порівнянні пакетів.
+
+У різних версіях ми використовували різні назви для однакових операцій.
+
+| Операція                      | Oracle v2                   | Останній frontend   |
+| ----------------------------- | --------------------------- | ------------------- |
+| Перегляд схеми                | `scheme.read`               | `scheme.view`       |
+| Редагування схеми             | `scheme.update`             | `scheme.edit`       |
+| Редагування полотна           | `canvas.edit`               | `scheme.edit`       |
+| Перегляд вкладень             | `attachment.read`           | `attachment.view`   |
+| Управління вкладеннями        | `attachment.manage`         | `attachment.manage` |
+| Видача ролей                  | `access.assignments.grant`  | `access.manage`     |
+| Відкликання ролей             | `access.assignments.revoke` | `access.manage`     |
+| Перегляд аудиту               | `access.audit.read`         | `audit.view`        |
+| Управління бібліотекою        | Відсутній                   | `library.manage`    |
+| Прив'язка бібліотеки до цехів | Відсутній                   | `library.assign`    |
+
+Якщо зараз просто взяти код з останнього повідомлення та підключити його до попередньої БД, частина перевірок повертатиме `false`, навіть якщо користувачу видано необхідну роль.
+
+### **Як це виправити з мінімальними змінами**
+
+Я рекомендую **залишити коди дозволів із Oracle v2 як основні**, а у frontend створити зручні константи.
+
+```
+// permissions.js
+
+export const P = Object.freeze({
+  SCHEME_VIEW: "scheme.read",
+  SCHEME_EDIT: "canvas.edit",
+
+  SCHEME_UPDATE: "scheme.update",
+  SCHEME_CREATE: "scheme.create",
+  SCHEME_DELETE: "scheme.delete",
+  SCHEME_SEARCH: "scheme.search",
+
+  ATTACHMENT_VIEW: "attachment.read",
+  ATTACHMENT_MANAGE: "attachment.manage",
+
+  CARD_VIEW: "card.read",
+  CARD_EDIT: "card.update",
+
+  ACCESS_USERS_READ: "access.users.read",
+  ACCESS_READ: "access.assignments.read",
+  ACCESS_GRANT: "access.assignments.grant",
+  ACCESS_REVOKE: "access.assignments.revoke",
+
+  LIBRARY_MANAGE: "library.manage",
+  LIBRARY_ASSIGN: "library.assign",
+
+  AUDIT_VIEW: "access.audit.read",
+});
+```
+
+Тепер у React-компонентах та контролері можна використовувати зрозумілу назву:
+
+```
+useCan(P.SCHEME_EDIT);
+```
+
+А фактично перевірятиметься `canvas.edit`, який вже існує в Oracle.
+
+Це дозволить уникнути перейменування наявних дозволів у БД.
+
+## **4. Друга розбіжність — надмірна деталізація permissions**
+
+У попередній структурі Oracle є такі дозволи:
+
+```
+node.create
+node.update
+node.delete
+
+edge.create
+edge.update
+edge.delete
+
+zvt.manage
+zvtBranch.manage
+annotation.manage
+specification.manage
+notes.manage
+```
+
+В останньому повідомленні я запропонував об'єднати більшість графічних операцій під одним дозволом.
+
+Ці два підходи можна поєднати.
+
+Я б залишив деталізовані дозволи в БД, але на поточному етапі використовував `canvas.edit` як основний дозвіл для графічних операцій.
+
+| Функція canvasController | Основний дозвіл                     |
+| ------------------------ | ----------------------------------- |
+| `addNode`                | `canvas.edit`                       |
+| `moveNode`               | `canvas.edit`                       |
+| `deleteNode`             | `canvas.edit`                       |
+| `rotateNode`             | `canvas.edit`                       |
+| `resizeNode`             | `canvas.edit`                       |
+| `addEdge`                | `canvas.edit`                       |
+| `updateEdge`             | `canvas.edit`                       |
+| `addZvt`                 | `canvas.edit`                       |
+| `deleteBranch`           | `canvas.edit`                       |
+| `addNote`                | `canvas.edit`                       |
+| `undo` / `redo`          | `canvas.edit`                       |
+| `updateInfoCard`         | `canvas.edit` + `card.update`       |
+| `deleteAttachment`       | `canvas.edit` + `attachment.manage` |
+| `saveScheme`             | `canvas.edit` + `scheme.update`     |
+
+Таким чином зараз ти не ускладнюєш систему, але залишаєш можливість у майбутньому розділити права детальніше.
+
+Важливо лише визначити єдину політику: якщо `canvas.edit` дозволяє всі звичайні графічні операції, відсутність `node.delete` не повинна трактуватися як окрема заборона. Інакше виникнуть суперечності між загальними та деталізованими дозволами.
+
+## **5. Третя розбіжність — SQL у middleware API**
+
+У файлі `minimal_api_access_express_oracle21.txt` використовуються назви колонок, які не відповідають структурі Oracle v2.
+
+| Таблиця             | Мінімальний API   | Oracle v2 |
+| ------------------- | ----------------- | --------- |
+| `ACCESS_ROLE`       | `ROLE_ID`         | `ID`      |
+| `ACCESS_ROLE`       | `ROLE_CODE`       | `CODE`    |
+| `ACCESS_PERMISSION` | `PERMISSION_ID`   | `ID`      |
+| `ACCESS_PERMISSION` | `PERMISSION_CODE` | `CODE`    |
+| `ACCESS_ASSIGNMENT` | `ASSIGNMENT_ID`   | `ID`      |
+
+Також у мінімальному API потрібно додати перевірку активності ролі та призначення.
+
+Тому я рекомендую привести `AccessRepository` до такого вигляду:
+
+```
+async canOnScheme({
+  userId,
+  schemeId,
+  permission
+}) {
+  const sql = `
+    SELECT 1 AS ALLOWED
+    FROM DUAL
+    WHERE EXISTS (
+      SELECT 1
+      FROM DOC_SCHEME s
+
+      JOIN ACCESS_ASSIGNMENT a
+        ON a.USER_ID = :userId
+
+      JOIN ACCESS_ROLE r
+        ON r.ID = a.ROLE_ID
+
+      JOIN ACCESS_ROLE_PERMISSION rp
+        ON rp.ROLE_ID = r.ID
+
+      JOIN ACCESS_PERMISSION p
+        ON p.ID = rp.PERMISSION_ID
+
+      WHERE s.ID = :schemeId
+
+        AND p.CODE = :permission
+
+        AND a.ACTIVE = 1
+        AND r.ACTIVE = 1
+
+        AND a.REVOKED_AT IS NULL
+
+        AND a.VALID_FROM <= SYSTIMESTAMP
+
+        AND (
+          a.VALID_TO IS NULL
+          OR a.VALID_TO > SYSTIMESTAMP
+        )
+
+        AND (
+          a.SCHEME_TYPE_ID IS NULL
+          OR a.SCHEME_TYPE_ID = s.SCHEME_TYPE_ID
+        )
+
+        AND (
+          a.SCOPE_TYPE = 'GLOBAL'
+
+          OR (
+            a.SCOPE_TYPE = 'DIVISION'
+            AND a.SCOPE_ID = s.DIVISION_ID
+          )
+
+          OR (
+            a.SCOPE_TYPE = 'UNIT'
+            AND a.SCOPE_ID = s.UNIT_ID
+          )
+
+          OR (
+            a.SCOPE_TYPE = 'ALBUM'
+            AND a.SCOPE_ID = s.ALBUM_ID
+          )
+
+          OR (
+            a.SCOPE_TYPE = 'SCHEME'
+            AND a.SCOPE_ID = s.ID
+          )
+        )
+    )
+  `;
+
+  const result = await this.db.execute(
+    sql,
+    {
+      userId,
+      schemeId,
+      permission
+    }
+  );
+
+  return result.rows.length > 0;
+}
+```
+
+Тепер middleware можна використовувати так:
+
+```
+router.get(
+  "/:schemeId",
+  authenticate,
+  requireSchemeAccess(
+    accessService,
+    "scheme.read"
+  ),
+  controller.getScheme
+);
+```
+
+Для збереження:
+
+```
+router.put(
+  "/:schemeId",
+  authenticate,
+  requireSchemeAccess(
+    accessService,
+    "scheme.update"
+  ),
+  controller.saveScheme
+);
+```
+
+Якщо endpoint збереження змінює полотно, необхідно перевіряти також `canvas.edit`. Обидва дозволи можна перевірити одним SQL-запитом.
+
+Також потрібно оновити whitelist дозволів у `requireSchemeAccess.js`.
+
+`DOC_SCHEME` тут залишається умовною назвою бізнес-таблиці. Її потрібно замінити на твою фактичну таблицю документів або відповідне представлення.
+
+## **6. Четверта розбіжність — useAccessStore**
+
+Це найсуттєвіша зміна на фронтенді.
+
+### **Як було в першому пакеті**
+
+```
+useAccessStore = {
+  subject: null,
+  schemeResource: null,
+  desiredMode: "viewer",
+
+  setSession,
+  setSchemeResource,
+  setDesiredMode,
+  getEffectiveMode,
+  can
+};
+```
+
+Також був файл `policy.js`, у якому на фронтенді перевірялися ролі, типи схем та області доступу.
+
+### **Як рекомендую зробити тепер**
+
+```
+useAccessStore = {
+  userPermissions: [],
+  schemePermissions: [],
+
+  currentSchemeId: null,
+
+  userReady: false,
+  schemeReady: false,
+
+  setUserAccess,
+  setSchemeAccess,
+  beginSchemeAccess,
+  resetAccess
+};
+```
+
+**Попередній підхід**
+
+API повертає ролі
+
+Frontend policy.js
+
+Перевірка ролей, цеху, unit, типу
+
+UI / Controller
+
+**Оновлений підхід**
+
+API перевіряє ролі та Scope
+
+Готові permissions
+
+Zustand: includes(permission)
+
+UI / Controller
+
+Другий варіант кращий для твого проєкту, оскільки не потрібно підтримувати дві однакові реалізації правил доступу — на Node.js та Next.js.
+
+Зокрема, у старому `permissions.js` є жорстко заданий об'єкт:
+
+```
+ROLE_PERMISSIONS = {
+  reader: [...],
+  editor: [...],
+  administrator: [...],
+  super_administrator: ["*"]
+};
+```
+
+Його я рекомендую прибрати з frontend-логіки авторизації. Відповідність ролей і дозволів вже зберігається в Oracle.
+
+Інакше, якщо ти створиш нову функціональну роль через адміністративну сторінку, доведеться ще й змінювати JavaScript та робити новий build Next.js.
+
+## **7. Чого не вистачає в попередньому API**
+
+Необхідно додати отримання ефективних дозволів.
+
+У мінімальному API вже є перевірка одного дозволу через `EXISTS`. Але для фронтенду потрібно вміти отримувати всі доступні дозволи одним запитом.
+
+Я б додав такі методи:
+
+```
+accessRepository.canOnScheme();
+
+accessRepository.getSchemePermissions();
+
+accessRepository.getUserPermissions();
+```
+
+І такі endpoint:
+
+| Endpoint                      | Призначення                                    |
+| ----------------------------- | ---------------------------------------------- |
+| `GET /api/access/me`          | Загальні можливості користувача                |
+| `GET /api/schemes/:id/access` | Дозволи на конкретну схему                     |
+| `GET /api/schemes/:id`        | Snapshot схеми, опціонально разом із дозволами |
+
+Наприклад, при завантаженні схеми API повертає:
+
+```
+{
+  "schemeId": 500,
+  "snapshot": {
+    "nodes": [],
+    "edges": []
+  },
+  "access": {
+    "permissions": [
+      "scheme.read",
+      "scheme.update",
+      "canvas.edit",
+      "card.read",
+      "card.update",
+      "attachment.read"
+    ]
+  }
+}
+```
+
+Для отримання `permissions` можна використати той самий SQL, що й у `canOnScheme`, але замість `EXISTS` та фільтра за конкретним permission повертати `SELECT DISTINCT p.CODE`.
+
+Тоді ти отримуватимеш всі дозволи на схему одним SQL-запитом, а не виконуватимеш окремий запит для кожної кнопки.
+
+Для списку схем альбому також бажано одразу повертати `canView` та `canEdit` для кожної схеми. Це дозволить правильно відображати кнопки ще до відкриття редактора.
+
+## **8. Чи підходить попередній код canvasController?**
+
+**Так. І саме тут можна зберегти найбільше попередньої роботи.**
+
+У першому пакеті вже є універсальна функція `guarded()`:
+
+```
+export function guarded(
+  permission,
+  action,
+  getResource
+) {
+  return (...args) => {
+    const resource = getResource
+      ? getResource(...args)
+      : null;
+
+    assertCanvasPermission(
+      permission,
+      resource
+    );
+
+    return action(...args);
+  };
+}
+```
+
+Тобто механізм автоматичного обгортання функцій вже був передбачений.
+
+Однак у попередній реалізації перевірявся дозвіл, але не враховувався режим, у якому користувач відкрив схему.
+
+Тому редактор, який відкрив схему для перегляду, формально міг викликати захищену функцію редагування.
+
+### **Що потрібно змінити**
+
+Залишити `guarded()`, але оновити внутрішню перевірку.
+
+```
+export function canEditNow(
+  permission = P.SCHEME_EDIT
+) {
+  const access = useAccessStore.getState();
+
+  const mode = useEditorModeStore.getState();
+
+  return (
+    access.schemeReady &&
+    mode.requestedMode === "editor" &&
+
+    access.schemePermissions.includes(
+      P.SCHEME_VIEW
+    ) &&
+
+    access.schemePermissions.includes(
+      P.SCHEME_EDIT
+    ) &&
+
+    access.schemePermissions.includes(
+      permission
+    )
+  );
+}
+```
+
+Якщо впроваджено блокування одночасного редагування, сюди також додається перевірка чинного edit lock для поточної схеми.
+
+Далі:
+
+```
+export function guarded(
+  permission,
+  action
+) {
+  return function (...args) {
+    if (!canEditNow(permission)) {
+      const error = new Error(
+        "Недостатньо прав для редагування"
+      );
+
+      error.code = "ACCESS_DENIED";
+
+      throw error;
+    }
+
+    return action.apply(this, args);
+  };
+}
+```
+
+Зберігаємо попередню поведінку з винятком `ACCESS_DENIED`, щоб не ламати наявну обробку помилок.
+
+Тепер можна централізовано захистити всі функції:
+
+```
+const editorCommands = {
+  addNode,
+  deleteNode,
+  moveNode,
+  rotateNode,
+  resizeNode,
+
+  addEdge,
+  deleteEdge,
+  updateEdge,
+
+  addZvt,
+  deleteZvt,
+  addBranch,
+  deleteBranch,
+
+  addNote,
+  deleteNote,
+
+  undo,
+  redo,
+};
+
+const protectedCommands =
+  Object.fromEntries(
+    Object.entries(editorCommands).map(
+      ([name, handler]) => [
+        name,
+        guarded(P.SCHEME_EDIT, handler)
+      ]
+    )
+  );
+
+export const canvasController = {
+  zoomIn,
+  zoomOut,
+  fitToScreen,
+  selectNode,
+  openNodeInfo,
+
+  ...protectedCommands,
+
+  saveScheme: guarded(
+    P.SCHEME_UPDATE,
+    saveScheme
+  ),
+
+  updateInfoCard: guarded(
+    P.CARD_EDIT,
+    updateInfoCard
+  ),
+
+  deleteAttachment: guarded(
+    P.ATTACHMENT_MANAGE,
+    deleteAttachment
+  ),
+};
+```
+
+Таким чином внутрішній код більшості функцій не потрібно змінювати.
+
+При цьому слід перевірити прямі виклики Zustand, асинхронні операції та старі імпорти незахищених функцій. Для асинхронних операцій перевірку варто повторювати перед фактичною мутацією, особливо якщо за час виконання користувач перейшов на іншу схему.
+
+## **9. Чи підходить попередня адміністративна сторінка?**
+
+Так, але потрібно розширити її можливості.
+
+У пакеті `admin_roles_v2_oracle21_implementation.txt` вже є окремі дозволи:
+
+```
+export const ADMIN_PERMISSION =
+  "access.assignments.grant";
+
+export const REVOKE_PERMISSION =
+  "access.assignments.revoke";
+
+export const READ_PERMISSION =
+  "access.assignments.read";
+
+export const SEARCH_PERMISSION =
+  "access.users.read";
+```
+
+Це навіть гнучкіше за загальний `access.manage` з останнього повідомлення. Тому я б залишив саме попередню деталізацію.
+
+Наприклад, користувач може мати право переглядати призначені ролі, але не видавати та не відкликати їх.
+
+Відповідно, UI:
+
+```
+<Can
+  permission={P.ACCESS_READ}
+  scope="user"
+>
+  <UserRolesTable />
+</Can>
+
+<Can
+  permission={P.ACCESS_GRANT}
+  scope="user"
+>
+  <GrantRoleButton />
+</Can>
+
+<Can
+  permission={P.ACCESS_REVOKE}
+  scope="user"
+>
+  <RevokeRoleButton />
+</Can>
+```
+
+А адміністративні вкладки:
+
+```
+const adminTabs = [
+  {
+    id: "access",
+    label: "Налаштування доступу",
+    permission: P.ACCESS_READ,
+    Component: AccessManagement
+  },
+  {
+    id: "library",
+    label: "Графічна бібліотека",
+    permission: P.LIBRARY_MANAGE,
+    Component: GraphicLibrary
+  },
+  {
+    id: "assign",
+    label: "Прив'язка до цехів",
+    permission: P.LIBRARY_ASSIGN,
+    Component: LibraryAssignments
+  },
+  {
+    id: "audit",
+    label: "Журнал дій",
+    permission: P.AUDIT_VIEW,
+    Component: AuditLog
+  }
+];
+```
+
+### **Що додати до Oracle**
+
+Потрібно доповнити довідник `ACCESS_PERMISSION` новими дозволами:
+
+```
+MERGE INTO ACCESS_PERMISSION t
+USING (
+    SELECT
+        'library.manage' CODE,
+        'Управління графічною бібліотекою' TITLE
+    FROM DUAL
+
+    UNION ALL
+
+    SELECT
+        'library.assign',
+        'Прив’язка графіки до підрозділів'
+    FROM DUAL
+) s
+ON (t.CODE = s.CODE)
+WHEN NOT MATCHED THEN
+    INSERT (CODE, TITLE)
+    VALUES (s.CODE, s.TITLE);
+
+COMMIT;
+```
+
+Після цього можна створити функціональні ролі та зв'язати їх із дозволами через наявну `ACCESS_ROLE_PERMISSION`.
+
+Наприклад:
+
+| Роль                  | Дозволи                          |
+| --------------------- | -------------------------------- |
+| `reader`              | Перегляд схем                    |
+| `editor`              | Перегляд і редагування схем      |
+| `administrator`       | Адміністрування доступів         |
+| `library_admin`       | Управління графічною бібліотекою |
+| `library_assigner`    | Прив'язка графіки до підрозділів |
+| `auditor`             | Перегляд журналу дій             |
+| `super_administrator` | Усі явно призначені дозволи      |
+
+У попередньому API адміністратора є обмеження:
+
+```
+export const EDITABLE_ROLES = new Set([
+  "reader",
+  "editor"
+]);
+```
+
+Це корисний захист від підвищення привілеїв. Не потрібно просто видаляти його. Для нових функціональних ролей варто визначити, хто має право їх призначати.
+
+Також знайшов конкретну SQL-помилку в адміністративному пакеті:
+
+```
+JOIN ACCESS_PERMISSION p
+  ON p.ID = rp.PERMISSION_ID
+  AND p.ACTIVE = 1
+```
+
+У структурі Oracle v2 таблиця `ACCESS_PERMISSION` не має колонки `ACTIVE`. Тому потрібно або додати цю колонку до DDL, або прибрати відповідну умову із запиту. Для мінімальної реалізації достатньо другого варіанта.
+
+## **10. Як виглядатиме остаточна система**
+
+**Oracle 21 v2**
+
+Єдина база ролей, дозволів та Scope
+
+**Admin API**
+
+Видача та відкликання ролей
+
+**Access API**
+
+Перевірка та отримання дозволів
+
+**useAccessStore**
+
+userPermissions + schemePermissions
+
+**useCan()**
+
+Кнопки та меню
+
+**useCanEdit()**
+
+Konva та режими
+
+**guarded()**
+
+canvasController
+
+**Can**
+
+Адміністративні вкладки
+
+Усі компоненти фронтенду використовують один набір дозволів. При цьому API залишається остаточною межею безпеки.
+
+## **11. Що конкретно потрібно переробити**
+
+### **Чекліст узгодження пакетів**
+
+0 / 12
+
+Oracle 21 v2
+
+Додати дозволи бібліотеки, функціональні ролі, перевірити обмеження та початкові дані.
+
+Admin Access API
+
+Виправити p.ACTIVE, перевірити правила делегування нових ролей.
+
+AccessRepository.js
+
+Узгодити SQL із колонками Oracle v2.
+
+AccessService.js
+
+Додати отримання ефективних дозволів.
+
+permissions.js
+
+Уніфікувати назви дозволів.
+
+policy.js (frontend)
+
+Прибрати дублювання серверної політики.
+
+useAccessStore.js
+
+Зберігати готові дозволи від API.
+
+useEditorModeStore.js
+
+Розділити режим відкриття та право редагування.
+
+guardCommand.js
+
+Оновити перевірку дозволу та режиму.
+
+canvasController.js
+
+Згрупувати функції та автоматично огорнути їх.
+
+useCanvasStore.js
+
+Захистити прямі мутації документа.
+
+UI / Konva / AdminPage
+
+Підключити Can, useCan, useCanEdit та конфігураційні меню.
+
+## **12. Що я рекомендую зробити далі**
+
+Враховуючи кількість попередньо сформованих пакетів, я б більше не створював окремі незалежні доповнення до кожного з них.
+
+Краще сформувати єдиний фінальний комплект **Access System v3.0 для «Альбому схем»**, розділений на п'ять узгоджених частин:
+
+| Пакет                          | Зміст                                          |
+| ------------------------------ | ---------------------------------------------- |
+| `01_oracle_access_v3.txt`      | Остаточний SQL та міграція з v2                |
+| `02_api_access_v3.txt`         | Repository, Service, Middleware, Routes        |
+| `03_frontend_access_v3.txt`    | Zustand, permissions, hooks, режими            |
+| `04_canvas_integration_v3.txt` | Controller, Konva, кнопки, меню, картки        |
+| `05_admin_access_v3.txt`       | Адміністративна сторінка та функціональні ролі |
+
+У всіх п'яти пакетах мають бути однакові назви permissions, таблиць, колонок, методів та форматів API-відповідей.
+
+**Мій висновок:** попередня робота не була марною. Основна архітектура Oracle, API та системи видачі ролей підходить. Найбільше доопрацювання потрібне саме для узгодження контрактів між компонентами та спрощення frontend-логіки.
+
+Я перевірив код раніше сформованих пакетів, але не запускав його на твоїй Oracle 21 та не перевіряв на фактичному коді редактора. Тому перед впровадженням рекомендую сформувати одну узгоджену версію, а не інтегрувати всі попередні пакети одночасно.

@@ -1,0 +1,338 @@
+ACCESS SYSTEM v3.0 — АЛЬБОМ СХЕМ
+Частина 04/05 — інтеграція Next.js / Konva / Zustand / MUI
+JavaScript, FSD. Контракт частин 01 final, 02, 03. Старі пакети не потрібні.
+
+1. ПРИНЦИП
+Oracle/API — межа безпеки. Frontend — захист від випадкових мутацій та UX.
+Не перевіряти назви ролей. EDIT = scheme.read + canvas.edit + scheme.update.
+Додатково чинний lease, режим editor, відсутність saving/writeBlocked.
+canvas.edit — агрегований дозвіл для nodes/edges/ZVT/notes/specTables/images.
+card.update і attachment.manage — окремі дозволи. Видалення об'єкта з
+карткою/вкладенням, undo, import, group delete теж можуть вимагати їх.
+Сервер перевіряє фактичний diff, незалежно від клієнтської перевірки.
+Не робити HTTP при drag, resize, rotate, select. Запис тільки через API v3.
+
+Структура (нові файли):
+src/features/canvas-access/mutations.js
+src/features/canvas-access/controller.js
+src/features/canvas-access/gestures.js
+src/features/canvas-access/CanvasAccessUI.jsx
+src/features/canvas-access/keyboard.js
+src/features/canvas-access/bootstrap.js
+У прикладах @/features/access — модуль частини 03; alias @/ налаштувати або
+замінити відносними імпортами. Імена власних методів — адаптаційні точки.
+
+=== mutations.js ===
+import {useAccessStore} from '@/features/access/store';
+import {canEditNow} from '@/features/access/policy';
+import {markDirty} from '@/features/access/session';
+import {AccessError} from '@/features/access/api';
+export function captureEdit(permissions=[]){
+ if(!canEditNow(permissions))throw new AccessError('ACCESS_DENIED',403);
+ const s=useAccessStore.getState();
+ return {userId:s.userId,schemeId:s.schemeId,token:s.lease.lockToken,permissions:[...permissions]};
+}
+export function assertEdit(ctx,extra=[]){
+ const s=useAccessStore.getState();
+ if(s.userId!==ctx.userId||s.schemeId!==ctx.schemeId||s.lease?.lockToken!==ctx.token||!canEditNow([...ctx.permissions,...extra]))throw new AccessError('STALE_OR_DENIED',403);
+}
+export function commitEdit(ctx,apply,extra=[]){
+ assertEdit(ctx,extra);markDirty();return apply();
+}
+// apply MUST be synchronous; do not pass async functions. Dirty before mutation
+// is conservative: an exception may leave dirty=true, never silently lose changes.
+export function wrapMutation(fn,permissions=[]){
+ return function(...args){const ctx=captureEdit(permissions);return commitEdit(ctx,()=>fn.apply(this,args));};
+}
+export async function prepareAndCommit(prepare,apply,permissions=[]){
+ const ctx=captureEdit(permissions);const value=await prepare();
+ return commitEdit(ctx,()=>apply(value));
+}
+// prepare must not mutate store or persist data. Async uploads are separate API
+// operations and require server permission + lease; use staging and cleanup.
+
+=== controller.js ===
+import {P} from '@/features/access/permissions';
+import {guarded} from '@/features/access/policy';
+import {saveScheme} from '@/features/access/session';
+import {wrapMutation} from './mutations';
+// Pass only synchronous raw handlers. Unknown names are NOT exposed.
+export function createCanvasController({view={},edit={},special={},buildSnapshot}){
+ const result={};
+ for(const [name,fn] of Object.entries(view))result[name]=guarded(fn,{edit:false});
+ for(const [name,fn] of Object.entries(edit))result[name]=wrapMutation(fn);
+ for(const [name,{handler,permissions}] of Object.entries(special))result[name]=wrapMutation(handler,permissions);
+ return Object.freeze({...result,buildSnapshot,saveScheme});
+}
+// Do not export raw edit handlers or call them from UI. View handlers must not
+// mutate document data. buildSnapshot is pure and must not mutate store.
+
+2. ЯК ПЕРЕРОБИТИ НАЯВНИЙ canvasController.js
+Залишити реалізації функцій. Замість старого export const canvasController = {...}
+використати наведений нижче шаблон. Перевірити назви власних функцій.
+import {createCanvasController} from '@/features/canvas-access/controller';
+import {P} from '@/features/access/permissions';
+export const canvasController=createCanvasController({
+ view:{zoomIn,zoomOut,fitToScreen,selectNode,selectEdge,clearSelection,pan},
+ edit:{addNode,moveNode,rotateNode,resizeNode,mirrorNode,copyNode,
+       addEdge,updateEdge,moveGroup,addBranch,addZvt,deleteZvt,deleteBranch,
+       addNote,updateNote,deleteNote,addCallout,updateCallout,deleteCallout,
+       addSpecTable,updateSpecTable,deleteSpecTable,addImage,updateImage,
+       addAnchor,moveAnchor,deleteAnchor,updateSheet,updateTextStyle},
+ special:{
+  updateInfoCard:{handler:updateInfoCard,permissions:[P.CARD_UPDATE]},
+  deleteNode:{handler:deleteNode,permissions:[P.CARD_UPDATE,P.ATTACHMENT_MANAGE]},
+  deleteEdge:{handler:deleteEdge,permissions:[P.CARD_UPDATE,P.ATTACHMENT_MANAGE]},
+  deleteSelection:{handler:deleteSelection,permissions:[P.CARD_UPDATE,P.ATTACHMENT_MANAGE]},
+  undo:{handler:undo,permissions:[P.CARD_UPDATE,P.ATTACHMENT_MANAGE]},
+  redo:{handler:redo,permissions:[P.CARD_UPDATE,P.ATTACHMENT_MANAGE]}
+ },buildSnapshot
+});
+Консервативна політика: delete/undo/redo потребують обох спеціальних прав,
+навіть якщо конкретний об'єкт їх не містить. Для більшої гнучкості визначати
+фактичний diff перед commit, але не послаблювати серверну перевірку.
+Перевірити copyNode: копія без зовнішніх ID, карток, вкладень; новий локальний ID.
+Якщо addImage/copyNode/updateSheet асинхронні — НЕ включати їх у sync edit;
+використовувати prepareAndCommit або окрему async команду з captureEdit.
+Видалення image/branch/table також класифікувати за можливими каскадами.
+Зберегти старі назви методів, щоб кнопки не потребували зміни викликів.
+
+3. ZUSTAND: ЗАХИСТ ПРЯМИХ МУТАЦІЙ
+У наявному store знайти всі document actions, які викликаються напряму з UI.
+Приклад адаптації (не створювати другий canvas store):
+import {wrapMutation} from '@/features/canvas-access/mutations';
+// всередині create((set,get)=>({...})):
+moveNode: wrapMutation((id,x,y)=>set(s=>({nodes:s.nodes.map(n=>n.id===id?{...n,x,y}:n)}))),
+setSelection: ids=>set({selectedIds:ids}), // UI-only, не dirty
+// loadSnapshot/resetCanvas — службові синхронні адаптери session.js.
+// Не використовувати їх для імпорту користувацького JSON.
+Обрати один основний рівень guard: controller або store. Для прямих store
+викликів додати guard у store; подвійна локальна перевірка допустима, але
+не створювати подвійні undo записи. Заборонити UI викликати setState({nodes...}).
+Не блокувати весь Zustand set: hydration, selection, viewport мають працювати.
+Перевірити підписки, autosave, drag callbacks, модальні форми, undo middleware.
+Не зберігати selection/zoom у документі, якщо вони мають бути доступні reader.
+
+=== gestures.js ===
+import {useAccessStore} from '@/features/access/store';
+import {captureEdit,assertEdit,commitEdit} from './mutations';
+// Один активний жест. Preview Konva не є станом документа.
+export function createGestureManager(){
+ let active=null;
+ function cancel(){const g=active;active=null;if(g)g.restore();}
+ const unsubscribe=useAccessStore.subscribe(()=>{
+  if(active)try{assertEdit(active.ctx);}catch{cancel();}
+ });
+ return {
+  start(restore,permissions=[]){cancel();active={ctx:captureEdit(permissions),restore};},
+  finish(apply){const g=active;active=null;if(!g)return false;
+   try{commitEdit(g.ctx,apply);return true;}catch(e){g.restore();throw e;}
+  },cancel,
+  check(){if(!active)return false;try{assertEdit(active.ctx);return true;}catch{cancel();return false;}},
+  isActive:()=>!!active,
+  dispose(){cancel();unsubscribe();}
+ };
+}
+
+=== CanvasAccessUI.jsx ===
+'use client';
+import React,{useEffect,useMemo,useRef} from 'react';
+import {Group,Rect,Transformer} from 'react-konva';
+import {Menu,MenuItem,Button,Stack,TextField} from '@mui/material';
+import {useCan,useCanEdit,canEditNow,can} from '@/features/access/policy';
+import {P} from '@/features/access/permissions';
+import {ModeStatus,AccessButton} from '@/features/access/ui';
+import {useAccessStore} from '@/features/access/store';
+import {createGestureManager} from './gestures';
+export function useGestures(){
+ const ref=useRef(null);
+ useEffect(()=>{const g=createGestureManager();ref.current=g;return()=>{g.dispose();ref.current=null;};},[]);
+ return ref;
+}
+export function ProtectedNode({node,controller,gestures,showError,onSelect,onInfo}){
+ const edit=useCanEdit(),latest=useRef(node);latest.current=node;
+ function restore(target){target.stopDrag();target.position({x:latest.current.x,y:latest.current.y});target.getLayer()?.batchDraw();}
+ return <Group x={node.x} y={node.y} draggable={edit}
+  onClick={()=>onSelect(node.id)} onDblClick={()=>onInfo(node.id)}
+  onDragStart={e=>{const t=e.target;try{if(!gestures.current)throw new Error('GESTURE_NOT_READY');gestures.current.start(()=>restore(t));}catch(err){restore(t);showError(err);}}}
+  onDragMove={e=>{if(!gestures.current?.check())restore(e.target);}}
+  onDragEnd={e=>{const t=e.target;try{if(!gestures.current?.finish(()=>controller.moveNode(node.id,t.x(),t.y())))restore(t);}catch(err){showError(err);}}}>
+  <Rect width={node.width||40} height={node.height||40} stroke="black" fill="white"/>
+ </Group>;
+}
+export function ProtectedTransformer({selectedNodes}){
+ const edit=useCanEdit(),ref=useRef(null);
+ useEffect(()=>{const t=ref.current;if(!t)return;t.nodes(edit?selectedNodes:[]);t.getLayer()?.batchDraw();return()=>{t.stopTransform();t.nodes([]);};},[edit,selectedNodes]);
+ return edit?<Transformer ref={ref} rotateEnabled={false} flipEnabled={false}/>:null;
+}
+export function ProtectedMenu({anchorEl,onClose,items,showError}){
+ const edit=useCanEdit(),permissions=useAccessStore(s=>s.schemePermissions),ready=useAccessStore(s=>s.schemeReady);
+ const visible=items.filter(i=>ready&&i.permissions.every(p=>permissions.includes(p))&&(!i.editorOnly||edit));
+ return <Menu anchorEl={anchorEl} open={Boolean(anchorEl)&&visible.length>0} onClose={onClose}>
+ {visible.map(i=><MenuItem key={i.id} onClick={async()=>{onClose();try{if(!(i.editorOnly?canEditNow(i.permissions):can(i.permissions)))return;await i.run();}catch(e){showError(e);}}}>{i.label}</MenuItem>)}
+ </Menu>;
+}
+export function SchemeToolbar({ViewerToolbar,EditorToolbar,onSave,gestures,showError}){
+ const edit=useCanEdit(),saving=useAccessStore(s=>s.saving),dirty=useAccessStore(s=>s.dirty);
+ return <Stack direction="row" spacing={1}><ModeStatus/><ViewerToolbar/>{edit&&<EditorToolbar/>}
+ <AccessButton permission={P.SCHEME_UPDATE} editorOnly hideWhenDenied={false} disabled={saving||!dirty} onClick={async()=>{try{if(gestures.current?.isActive())throw new Error('FINISH_GESTURE_FIRST');await onSave();}catch(e){showError(e);}}}>Зберегти</AccessButton></Stack>;
+}
+export function InfoCardForm({value,onChange,onSave}){
+ const read=useCan(P.CARD_READ),edit=useCanEdit([P.CARD_UPDATE]);
+ if(!read)return null;
+ return <Stack><TextField value={value} onChange={e=>{if(canEditNow([P.CARD_UPDATE]))onChange(e.target.value);}} slotProps={{input:{readOnly:!edit}}}/>
+ {edit&&<Button onClick={()=>{if(canEditNow([P.CARD_UPDATE]))onSave();}}>Зберегти картку</Button>}</Stack>;
+}
+
+4. KONVA: ІНТЕГРАЦІЯ У ВЛАСНІ LAYERS
+У EditorCanvas один useGestures() і useCanEdit(); передати gestures у NodeLayer,
+EdgeLayer, ZvtLayer, AnchorLayer, ImageLayer, NotesLayer, SpecTableLayer.
+ProtectedNode — приклад для заміни обробників, не заміна вашої графіки.
+У груповому drag restore має відновити ВСІ переміщені Konva nodes і edges.
+У transform start: capture початкових x/y/rotation/scale/width/height;
+restore: transformer.stopTransform(), відновити всі атрибути зі store;
+transform end: перевірити gesture.finish, нормалізувати scale в розмір,
+обмежити min/max, крок 5%, rotation кратний 90°, перерахувати anchors;
+одна атомарна мутація для nodes + edges + ZVT. Не робити setState на preview.
+Якщо поточна реалізація змінює store на dragMove — перенести це в preview,
+інакше при втраті lease неможливо безпечно відкотити жест.
+Не вимикати listening у всього Layer: reader має відкривати картки і вкладення.
+Stage pan/zoom/selection залишити. AnchorLayer: показувати read-only anchors
+за потреби, але draggable та add/delete anchor лише editor.
+Transformer приклад вище керує видимістю; його onTransformStart/End
+підключити до gesture manager за тією самою схемою, що drag.
+
+5. КОНТЕКСТНІ МЕНЮ
+Приклад items для node (формувати з актуальним id):
+const items=[
+ {id:'info',label:'Інформаційна картка',permissions:[P.CARD_READ],run:()=>openInfo(node.id)},
+ {id:'attachments',label:'Вкладення',permissions:[P.ATTACHMENT_READ],run:()=>openAttachments(node.id)},
+ {id:'copy',label:'Копіювати',permissions:[P.CANVAS_EDIT],editorOnly:true,run:()=>canvasController.copyNode(node.id)},
+ {id:'rotate',label:'Повернути на 90°',permissions:[P.CANVAS_EDIT],editorOnly:true,run:()=>canvasController.rotateNode(node.id,90)},
+ {id:'delete',label:'Видалити',permissions:[P.CARD_UPDATE,P.ATTACHMENT_MANAGE],editorOnly:true,run:()=>canvasController.deleteNode(node.id)}
+];
+<ProtectedMenu anchorEl={anchorEl} onClose={closeMenu} items={items} showError={showError}/>
+Аналогічно для edges, branch, ZVT, notes, images. Меню фільтрується реактивно;
+при кліку повторна перевірка, а controller залишається останнім локальним guard.
+
+=== keyboard.js ===
+import {canEditNow} from '@/features/access/policy';
+export function bindCanvasKeyboard({controller,gestures,showError,isCanvasActive}){
+ const handler=e=>{
+  if(!isCanvasActive()||e.defaultPrevented||e.isComposing||e.repeat)return;
+  const t=e.target;if(t?.closest?.('input,textarea,select,[contenteditable=true],[role=dialog]'))return;
+  const mod=e.ctrlKey||e.metaKey,key=e.key.toLowerCase();
+  if(!canEditNow()||gestures.current?.isActive())return;
+  let action;
+  if(mod&&key==='s')action=()=>controller.saveScheme();
+  else if(mod&&key==='z')action=()=>e.shiftKey?controller.redo():controller.undo();
+  else if(mod&&key==='y')action=()=>controller.redo();
+  else if(mod&&key==='c')action=()=>controller.copySelectionToClipboard();
+  else if(mod&&key==='v')action=()=>controller.pasteSelection();
+  else if(key==='delete')action=()=>controller.deleteSelection();
+  if(!action)return;e.preventDefault();Promise.resolve().then(action).catch(showError);
+ };
+ window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler);
+}
+// copySelectionToClipboard/pasteSelection — додати до controller за фактичними
+// методами. Clipboard локальний на вкладку, очищати при logout/зміні схеми.
+// Copy payload очищає DB bindings, cards, attachments; paste remaps IDs/edges.
+// Async clipboard read: captureEdit перед await, commitEdit після await.
+
+6. IMPORT / EXPORT / COPY / ASYNC MODALS
+import {prepareAndCommit,captureEdit,commitEdit} from '@/features/canvas-access/mutations';
+async function importFile(file,{validateAndNormalize,replaceDocument}){
+ return prepareAndCommit(async()=>{
+  if(file.size>10*1024*1024)throw new Error('FILE_TOO_LARGE');
+  return validateAndNormalize(JSON.parse(await file.text()));
+ },snapshot=>replaceDocument(snapshot),[P.CARD_UPDATE,P.ATTACHMENT_MANAGE]);
+}
+validateAndNormalize — адаптер існуючого формату: whitelist полів, finite coords,
+унікальні ID, цілісність edges/branches, обмеження розмірів, нові локальні ID
+при merge/copy, не приймати schemeId/revision/lockToken з файлу. Сервер повторно
+перевіряє payload. replaceDocument — sync atomic update, один undo record.
+Експорт: тільки за scheme.read + canvas.read і згідно політики підприємства;
+не експортувати картки/вкладення без відповідних read permissions. Не додавати
+новий permission scheme.export без seed у Oracle. Якщо експорт заборонено
+політикою — окремий permission та endpoint. Не використовувати export для
+обходу відкликаних прав. Copy scheme очищає прив'язки, але не змінює lease.
+Для модального вікна: const ctx=captureEdit([P.CARD_UPDATE]) при відкритті;
+при submit commitEdit(ctx,()=>controller.updateInfoCard(id,form));
+не застосовувати форму старої схеми до нової. При втраті прав закрити форму
+або перевести в read-only; очистити захищені дані при втраті read.
+
+7. ВИДАЛЕННЯ СХЕМИ — ДОДАТИ В session.js ЧАСТИНИ 03
+Цей метод розмістити саме у session.js, щоб використовувати той самий epoch,
+opening/renewing, stop(), check(), suspend(), adapter і saving mutex.
+export async function deleteCurrentScheme({discard=false}={}){
+ requireClean(discard);
+ if(!canEditNow([P.SCHEME_DELETE]))throw new AccessError('ACCESS_DENIED',403);
+ const s=get(),e=epoch,id=s.schemeId;set({saving:true});
+ try{
+  await accessApi.remove(id,s.lease.lockToken,s.revision);check(e,id);
+  ++epoch;++refreshSeq;stop();set(emptyScheme());adapter.clearCanvas();
+ }catch(err){if(current(e,id))suspend(err.code||'DELETE_UNKNOWN');throw err;}
+ finally{if(current(e,id))set({saving:false});}
+}
+Викликати після явного підтвердження користувача. Якщо dirty — окремо підтвердити
+discard. При NETWORK_UNKNOWN не повторювати DELETE автоматично; звірити стан.
+Сервер видаляє ресурс та lease у транзакції (частина 02). Не робити старий DELETE.
+
+=== bootstrap.js ===
+import {configureAccessApi} from '@/features/access/api';
+import {configureCanvasAccess,loadUserAccess,refreshSchemeAccess,onVisibility} from '@/features/access/session';
+export function configureEditorAccess({authStore,canvasStore,controller}){
+ configureAccessApi({getToken:()=>authStore.getState().accessToken});
+ configureCanvasAccess({loadSnapshot:s=>canvasStore.getState().loadSnapshot(s),buildSnapshot:()=>controller.buildSnapshot(),clearCanvas:()=>canvasStore.getState().resetCanvas()});
+}
+export function bindEditorAccessEvents(socket,showError){
+ const update=()=>{void loadUserAccess().catch(showError);void refreshSchemeAccess().catch(showError);};
+ socket.on('update',update);document.addEventListener('visibilitychange',onVisibility);window.addEventListener('focus',onVisibility);
+ return()=>{socket.off('update',update);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('focus',onVisibility);};
+}
+// Використати один bootstrap та один socket subscription, не дублювати частину 03.
+// Для частих update — фільтрувати access/lock events за фактичним контрактом.
+
+8. ПОРЯДОК ВПРОВАДЖЕННЯ
+1) Підключити частини 01–03; перевірити GET snapshot/access, lease, save.
+2) Додати mutations.js/controller.js; класифікувати всі публічні команди.
+3) Замінити export canvasController, не переписувати геометрію.
+4) Перевірити прямі store mutations та async callbacks.
+5) Підключити useCanEdit до toolbar, draggable, anchors, transformer.
+6) Перевести context menus на конфігурацію, картки на readOnly.
+7) Підключити keyboard, import, undo/redo, group move, snapshot save.
+8) Вимкнути старі API write paths або захистити їх на сервері. Для окремих
+   attachment/card endpoints потрібні permission, lease, revision та resource
+   ownership; якщо їх немає в API v3 — не залишати незахищені старі маршрути.
+9) Підключити deleteCurrentScheme, navigation guard, logout та socket lifecycle.
+10) Пройти тестову матрицю нижче.
+
+9. ТЕСТОВА МАТРИЦЯ (ручні інтеграційні тести)
+Reader: zoom/pan/select/read card працюють, add/move/delete/import/undo/save — ні.
+Editor у view: ті самі обмеження, acquire не викликається.
+Editor з lease: графічні команди працюють, dirty=true; save revision N+1.
+Editor без card.update: форма readOnly, direct updateInfoCard throws.
+Editor без attachment.manage: не можна видалити вкладення чи захищений об'єкт.
+Друга вкладка: SCHEME_LOCKED, відсутність мутацій навіть через controller.
+Втрата lease під час drag: restore, жодного commit, попередній dirty збережено.
+Втрата lease під час file read: commitEdit throws, новий snapshot не застосовано.
+Перехід A -> B під час async modal: старий ctx не проходить.
+Heartbeat оновив expiresAt: той самий lockToken, жест залишається валідним.
+Save in progress: жодна мутація не проходить, revision не змінюється локально до відповіді.
+Відкликання ролі: refresh блокує UI; API відхиляє write незалежно від UI.
+Втрата card.read: очистити форму/cache, не показувати старі захищені дані.
+Import malformed JSON: не змінює документ. Import valid: dirty + один undo.
+Keyboard у textarea/dialog: не викликає canvas delete/undo.
+Logout: canvas і clipboard очищені; release best effort.
+Прямий HTTP без lease/permission: 403/409 відповідно до API v3.
+
+10. МЕЖІ ГОТОВНОСТІ
+Це повний інтеграційний шаблон для частини 04, не заміна існуючої геометрії.
+Фактичні canvasController/useCanvasStore/Layer файли не надані в цій розмові.
+Потрібно зіставити назви методів, структуру snapshot, group transforms,
+clipboard, modal lifecycle, validateAndNormalize, undo та існуючі API.
+Не заявляємо, що всі прямі мутації вже знайдені або що код протестований
+у вашому Next.js. Консервативні додаткові permissions для delete/undo/import
+обрані для уникнення обходу card/attachment policy; можна уточнити diff.
+Частина 05: адміністративний UI, функціональні ролі, бібліотека, аудит,
+примусове розблокування та відсутні адміністративні endpoint.

@@ -1,0 +1,356 @@
+ACCESS SYSTEM v3.0 — АЛЬБОМ СХЕМ
+Частина 03/05 — Next.js + Zustand + MUI, JavaScript
+Контракт: 01_oracle_access_v3_final.txt та 02_api_access_v3.txt.
+Самодостатній frontend-модуль. Не копіювати старі policy.js, ROLE_PERMISSIONS.
+
+1. ВСТАНОВЛЕННЯ
+npm install zustand @mui/material @emotion/react @emotion/styled
+Створити src/features/access/{permissions,api,store,policy,session}.js та ui.jsx.
+Імпорти відносні; у своєму проєкті можна використовувати @/.
+Один store на вкладку, одна активна схема. Не persist, не localStorage для lease.
+API URL: NEXT_PUBLIC_API_BASE=/api (same-origin proxy) або https://api.example/api.
+Існуючий useAuthStore залишається джерелом токена; адаптер getToken нижче.
+Не створювати новий JWT, не декодувати JWT для визначення прав.
+
+=== permissions.js ===
+export const P=Object.freeze({
+ SCHEME_READ:'scheme.read',SCHEME_SEARCH:'scheme.search',SCHEME_CREATE:'scheme.create',
+ SCHEME_UPDATE:'scheme.update',SCHEME_DELETE:'scheme.delete',CANVAS_READ:'canvas.read',CANVAS_EDIT:'canvas.edit',
+ NODE_CREATE:'node.create',NODE_UPDATE:'node.update',NODE_DELETE:'node.delete',
+ EDGE_CREATE:'edge.create',EDGE_UPDATE:'edge.update',EDGE_DELETE:'edge.delete',
+ ZVT_MANAGE:'zvt.manage',BRANCH_MANAGE:'zvtBranch.manage',ANNOTATION_MANAGE:'annotation.manage',
+ SPEC_MANAGE:'specification.manage',NOTES_MANAGE:'notes.manage',
+ CARD_READ:'card.read',CARD_UPDATE:'card.update',ATTACHMENT_READ:'attachment.read',ATTACHMENT_MANAGE:'attachment.manage',
+ ACCESS_USERS_READ:'access.users.read',ACCESS_READ:'access.assignments.read',ACCESS_GRANT:'access.assignments.grant',
+ ACCESS_REVOKE:'access.assignments.revoke',ACCESS_ROLES_MANAGE:'access.roles.manage',AUDIT_READ:'access.audit.read',
+ LIBRARY_MANAGE:'library.manage',LIBRARY_ASSIGN:'library.assign',LOCK_OVERRIDE:'scheme.lock.override'
+});
+export const EDIT=[P.SCHEME_READ,P.CANVAS_EDIT,P.SCHEME_UPDATE];
+export const ADMIN=[P.ACCESS_USERS_READ,P.ACCESS_READ,P.ACCESS_GRANT,P.ACCESS_REVOKE,P.ACCESS_ROLES_MANAGE,P.AUDIT_READ,P.LIBRARY_MANAGE,P.LIBRARY_ASSIGN,P.LOCK_OVERRIDE];
+// Константи — зручність, не whitelist. Новий permission працює і як рядок.
+// node.*, edge.* збережені для сумісності; canvas.edit — агрегований дозвіл.
+
+=== api.js ===
+export class AccessError extends Error {
+ constructor(code,status=0,details=null){super(code);this.code=code;this.status=status;this.details=details;}
+}
+let getToken=()=>null;
+export function configureAccessApi(options){getToken=options.getToken;}
+export async function request(path,{method='GET',body,lockToken,signal,authToken}={}){
+ const token=authToken??await getToken();
+ if(!token)throw new AccessError('UNAUTHENTICATED',401);
+ const controller=new AbortController();
+ const abort=()=>controller.abort();
+ if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+ const timeout=setTimeout(abort,15000);
+ try{
+  const response=await fetch(`${process.env.NEXT_PUBLIC_API_BASE||'/api'}${path}`,{
+   method,cache:'no-store',signal:controller.signal,
+   headers:{Authorization:`Bearer ${token}`,...(body!==undefined?{'Content-Type':'application/json'}:{}),...(lockToken?{'X-Edit-Lock':lockToken}:{})},
+   ...(body!==undefined?{body:JSON.stringify(body)}:{})
+  });
+  if(response.status===204)return null;
+  const data=await response.json().catch(()=>null);
+  if(!response.ok)throw new AccessError(data?.code||'HTTP_ERROR',response.status,data?.details);
+  if(!data)throw new AccessError('INVALID_RESPONSE');
+  return data;
+ }catch(e){if(e instanceof AccessError)throw e;throw new AccessError('NETWORK_UNKNOWN');}
+ finally{clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
+}
+const path=id=>`/schemes/${encodeURIComponent(id)}`;
+export const accessApi={
+ me:opts=>request('/access/me',opts),
+ get:(id,opts)=>request(path(id),opts),
+ access:(id,opts)=>request(path(id)+'/access',opts),
+ acquire:id=>request(path(id)+'/lock',{method:'POST'}),
+ renew:(id,lockToken)=>request(path(id)+'/lock',{method:'PUT',lockToken}),
+ release:(id,lockToken,authToken)=>request(path(id)+'/lock',{method:'DELETE',lockToken,authToken}),
+ save:(id,lockToken,revision,snapshot)=>request(path(id),{method:'PUT',lockToken,body:{revision,snapshot}}),
+ remove:(id,lockToken,revision)=>request(path(id),{method:'DELETE',lockToken,body:{revision}}),
+ list:(albumId,offset=0,limit=50)=>request(`/albums/${encodeURIComponent(albumId)}/schemes?offset=${offset}&limit=${limit}`),
+ create:(albumId,body)=>request(`/albums/${encodeURIComponent(albumId)}/schemes`,{method:'POST',body})
+};
+
+=== store.js ===
+'use client';
+import {create} from 'zustand';
+export const emptyScheme=()=>({schemeId:null,schemePermissions:[],schemeReady:false,requestedMode:'view',phase:'idle',lease:null,revision:null,dirty:false,saving:false,issue:null,holder:null,writeBlocked:false});
+export const useAccessStore=create(()=>({userId:null,roles:[],userPermissions:[],userReady:false,...emptyScheme()}));
+// phase: idle/loading/view/acquiring/editor/suspended/error.
+// lease: {lockToken,expiresAt,deadline}; deadline — monotonic performance.now().
+// snapshot не дублюємо: він залишається у useCanvasStore.
+
+=== policy.js ===
+'use client';
+import {useAccessStore} from './store';
+import {EDIT,P,ADMIN} from './permissions';
+import {AccessError} from './api';
+export const all=(actual,required)=>required.every(p=>actual.includes(p));
+export function allowed(s,permission,scope='scheme'){
+ const required=Array.isArray(permission)?permission:[permission];
+ if(scope==='user')return s.userReady&&all(s.userPermissions,required);
+ return scope==='scheme'&&s.schemeReady&&all(s.schemePermissions,required);
+}
+export function editable(s,extra=[]){
+ return s.requestedMode==='editor'&&s.phase==='editor'&&!s.writeBlocked&&!s.saving&&
+ !!s.lease&&performance.now()<s.lease.deadline&&allowed(s,[...EDIT,...extra]);
+}
+export const can=(p,scope)=>allowed(useAccessStore.getState(),p,scope);
+export const useCan=(p,scope)=>useAccessStore(s=>allowed(s,p,scope));
+export const canEditNow=(extra=[])=>editable(useAccessStore.getState(),extra);
+export const useCanEdit=(extra=[])=>useAccessStore(s=>editable(s,extra));
+export const useAdminVisible=()=>useAccessStore(s=>s.userReady&&ADMIN.some(p=>s.userPermissions.includes(p)));
+export function guarded(handler,{permissions=[],edit=true}={}){
+ return function(...args){
+  if(!(edit?canEditNow(permissions):can([P.SCHEME_READ,...permissions])))throw new AccessError('ACCESS_DENIED',403);
+  return handler.apply(this,args);
+ };
+}
+// Для async handler перевірити також контекст після await перед мутацією.
+
+=== session.js ===
+'use client';
+import {useAccessStore,emptyScheme} from './store';
+import {accessApi,AccessError} from './api';
+import {all,canEditNow} from './policy';
+import {EDIT,P} from './permissions';
+const get=useAccessStore.getState,set=useAccessStore.setState;
+let epoch=0,userEpoch=0,timer=null,expiryTimer=null,opening=false,renewing=false,refreshSeq=0;
+let adapter=null;
+export function configureCanvasAccess(value){
+ for(const name of ['loadSnapshot','buildSnapshot','clearCanvas'])if(typeof value[name]!=='function')throw new Error('Missing canvas adapter: '+name);
+ adapter=value;
+}
+function stop(){clearTimeout(timer);clearTimeout(expiryTimer);timer=null;expiryTimer=null;}
+function current(e,id){return e===epoch&&get().schemeId===id;}
+function check(e,id){if(!current(e,id))throw new AccessError('STALE_SESSION');}
+function requireClean(discard){if(get().saving||opening||renewing)throw new AccessError('OPERATION_PENDING');if(get().dirty&&!discard)throw new AccessError('UNSAVED_CHANGES');}
+function suspend(code){stop();set({phase:'suspended',issue:code,writeBlocked:true});}
+function leaseFrom(data,start,lockToken=data.lockToken){
+ if(!lockToken||!Number.isFinite(Date.parse(data.expiresAt)))throw new AccessError('INVALID_LEASE');
+ // TTL 90s, запас 5s; відлік від початку запиту, не від відповіді.
+ return {lockToken,expiresAt:data.expiresAt,deadline:start+85000};
+}
+function schedule(e,id){
+ stop();const lease=get().lease;if(!lease)return;
+ expiryTimer=setTimeout(()=>{if(current(e,id)&&get().lease===lease)suspend('LOCK_EXPIRED');},Math.max(0,lease.deadline-performance.now()));
+ timer=setTimeout(()=>{void heartbeat(e,id);},30000);
+}
+async function bestRelease(id,lease,authToken){if(id&&lease)try{await accessApi.release(id,lease.lockToken,authToken);}catch{/* TTL звільнить lease */}}
+export async function loadUserAccess(){
+ const seq=++userEpoch;set({userReady:false,userPermissions:[],roles:[]});
+ const data=await accessApi.me();if(seq!==userEpoch)return;
+ set({userId:data.userId,roles:data.roles,userPermissions:data.permissions,userReady:true});
+}
+export async function closeScheme({discard=false,authToken}={}){
+ requireClean(discard);const old=get();++epoch;++refreshSeq;stop();set(emptyScheme());adapter?.clearCanvas();
+ await bestRelease(old.schemeId,old.lease,authToken);
+}
+export async function logoutAccess(authToken){
+ // Виклик до очищення auth; UI має запропонувати export незбережених змін.
+ const old=get();++epoch;++userEpoch;++refreshSeq;stop();set({userId:null,roles:[],userPermissions:[],userReady:false,...emptyScheme()});adapter?.clearCanvas();
+ await bestRelease(old.schemeId,old.lease,authToken);
+}
+export async function openScheme(schemeId,mode='view',{discard=false}={}){
+ if(!adapter)throw new Error('configureCanvasAccess first');
+ if(!Number.isSafeInteger(Number(schemeId))||Number(schemeId)<1)throw new AccessError('INVALID_ID');
+ requireClean(discard);opening=true;
+ const id=Number(schemeId),old=get(),e=++epoch;stop();++refreshSeq;
+ set({...emptyScheme(),schemeId:id,requestedMode:mode==='editor'?'editor':'view',phase:'loading'});
+ let acquired=null;
+ try{
+  adapter.clearCanvas();await bestRelease(old.schemeId,old.lease);check(e,id);
+  let data=await accessApi.get(id);check(e,id);
+  if(Number(data.schemeId)!==id||!all(data.access.permissions,[P.SCHEME_READ]))throw new AccessError('ACCESS_DENIED',403);
+  let issue=null,holder=null;
+  if(mode==='editor'&&all(data.access.permissions,EDIT)){
+   set({phase:'acquiring'});const start=performance.now();
+   try{const result=await accessApi.acquire(id);acquired=leaseFrom(result,start);check(e,id);}
+   catch(err){if(err.code==='STALE_SESSION')throw err;issue=err.code;holder=err.details?.holder??null;}
+   if(acquired){data=await accessApi.get(id);check(e,id);
+    if(!all(data.access.permissions,EDIT)||performance.now()>=acquired.deadline){await bestRelease(id,acquired);acquired=null;issue='EDIT_UNAVAILABLE';}
+   }
+  }else if(mode==='editor')issue='ACCESS_DENIED';
+  check(e,id);if(Number(data.schemeId)!==id||!all(data.access.permissions,[P.SCHEME_READ]))throw new AccessError('ACCESS_DENIED',403);
+  // Адаптер синхронний: hydration не проходить через guarded mutation.
+  adapter.loadSnapshot(data.snapshot);
+  set({schemePermissions:data.access.permissions,schemeReady:true,revision:data.revision,lease:acquired,phase:acquired?'editor':'view',issue,holder,dirty:false});
+  if(acquired)schedule(e,id);
+ }catch(err){await bestRelease(id,acquired);if(current(e,id)){adapter.clearCanvas();set({phase:'error',schemeReady:false,lease:null,issue:err.code||'LOAD_FAILED'});}throw err;}
+ finally{opening=false;}
+}
+async function heartbeat(e,id){
+ if(!current(e,id)||renewing)return;
+ const lease=get().lease;if(!lease)return;
+ if(performance.now()>=lease.deadline){suspend('LOCK_EXPIRED');return;}
+ renewing=true;const start=performance.now();
+ try{
+  const data=await accessApi.renew(id,lease.lockToken);check(e,id);
+  if(get().phase!=='editor')return; // не відновлювати автоматично після конфлікту
+  const next=leaseFrom(data,start,lease.lockToken);
+  if(performance.now()>=next.deadline){suspend('LOCK_EXPIRED');return;}
+  set({lease:next});schedule(e,id);
+ }catch(err){if(current(e,id))suspend(err.code||'LOCK_LOST');}
+ finally{renewing=false;}
+}
+export function markDirty(){if(!canEditNow())throw new AccessError('ACCESS_DENIED',403);set({dirty:true});}
+export async function saveScheme(){
+ if(!canEditNow())throw new AccessError('ACCESS_DENIED',403);
+ const s=get(),e=epoch,id=s.schemeId;set({saving:true});
+ try{
+  const snapshot=structuredClone(adapter.buildSnapshot());
+  const result=await accessApi.save(id,s.lease.lockToken,s.revision,snapshot);check(e,id);
+  if(Number(result.schemeId)!==id||result.revision!==s.revision+1)throw new AccessError('INVALID_RESPONSE');
+  set({revision:result.revision,dirty:false});return result;
+ }catch(err){if(current(e,id)){suspend(err.code||'SAVE_UNKNOWN');}throw err;}
+ finally{if(current(e,id))set({saving:false});}
+}
+export async function refreshSchemeAccess(){
+ const s=get(),e=epoch,id=s.schemeId,seq=++refreshSeq;if(!id||!s.schemeReady)return;
+ set({writeBlocked:true});
+ try{const data=await accessApi.access(id);if(!current(e,id)||seq!==refreshSeq)return;
+  if(Number(data.schemeId)!==id||!all(data.permissions,[P.SCHEME_READ]))throw new AccessError('ACCESS_DENIED',403);
+  set({schemePermissions:data.permissions});
+  if(s.lease&&!all(data.permissions,EDIT)){suspend('ACCESS_DENIED');await bestRelease(id,s.lease);if(current(e,id))set({lease:null});}
+  else if(get().phase!=='suspended')set({writeBlocked:false});
+ }catch(err){if(current(e,id)&&seq===refreshSeq){set({schemeReady:false,schemePermissions:[]});suspend(err.code||'ACCESS_UNKNOWN');}}
+}
+export function onVisibility(){const s=get();if(s.lease&&performance.now()>=s.lease.deadline)suspend('LOCK_EXPIRED');}
+// Перехід editor -> view або повторне отримання lease: openScheme(id,mode).
+// Не робити автоматичний reload при dirty; користувач вирішує export/discard.
+// Після NETWORK_UNKNOWN при save — GET для звірки revision та snapshot, не retry PUT.
+// При втраті прав читання UI приховує canvas; локальні дані не показувати іншому користувачу.
+
+=== ui.jsx ===
+'use client';
+import React from 'react';
+import {Button,IconButton,Alert,Stack,Chip} from '@mui/material';
+import {useCan,useCanEdit} from './policy';
+import {useAccessStore} from './store';
+export function Can({permission,scope='scheme',fallback=null,children}){
+ return useCan(permission,scope)?children:fallback;
+}
+export function EditorOnly({children,fallback=null}){return useCanEdit()?children:fallback;}
+function AccessControl({Component,permission,scope='scheme',editorOnly=false,hideWhenDenied=true,disabled=false,...props}){
+ const allowed=useCan(permission,scope),edit=useCanEdit();const enabled=allowed&&(!editorOnly||edit);
+ if(!enabled&&hideWhenDenied)return null;
+ return <Component {...props} disabled={disabled||!enabled}/>;
+}
+export function AccessButton(props){return <AccessControl Component={Button} {...props}/>;}
+export function AccessIconButton(props){return <AccessControl Component={IconButton} {...props}/>;}
+export function ModeStatus(){
+ const phase=useAccessStore(s=>s.phase),issue=useAccessStore(s=>s.issue),holder=useAccessStore(s=>s.holder),edit=useCanEdit();
+ return <Stack spacing={1}><Chip label={edit?'Редактор':phase==='loading'||phase==='acquiring'?'Завантаження':'Переглядач'}/>{issue&&<Alert severity="warning">{issue==='SCHEME_LOCKED'?`Схему редагує ${holder?.username||'інший користувач'}`:issue==='REVISION_CONFLICT'?'Версія змінилася. Не перезаписуйте схему.':`Редагування недоступне: ${issue}`}</Alert>}</Stack>;
+}
+
+2. ПІДКЛЮЧЕННЯ ДО НАЯВНОГО AUTH І CANVAS
+У клієнтському bootstrap, один раз після створення store:
+configureAccessApi({getToken:()=>useAuthStore.getState().accessToken});
+configureCanvasAccess({
+ loadSnapshot:snapshot=>useCanvasStore.getState().loadSnapshot(snapshot),
+ buildSnapshot:()=>canvasController.buildSnapshot(),
+ clearCanvas:()=>useCanvasStore.getState().resetCanvas()
+});
+Назви accessToken/loadSnapshot/buildSnapshot/resetCanvas — адаптери до фактичних методів.
+loadSnapshot/resetCanvas — службові синхронні операції, не користувацький import.
+При login await loadUserAccess(); при logout спочатку підтвердити незбережені зміни,
+await logoutAccess(useAuthStore.getState().accessToken), потім очистити auth.
+При зміні акаунта обов'язково logoutAccess попередньої сесії. Не перемикати
+акаунт під час opening/renewing/save; дочекатися завершення або перезавантажити вкладку.
+Не використовувати token із URL. Для refresh JWT інтегрувати наявний auth transport;
+не повторювати автоматично POST acquire або PUT save після невідомого результату.
+
+3. СТОРІНКА СХЕМИ
+URL /schemes/500?mode=view або ?mode=editor — тільки побажання користувача.
+Викликати openScheme(500,'view') або openScheme(500,'editor') через єдиний
+обробник навігації. Після завершення можна змінити URL. При прямому URL
+викликати той самий метод після готовності auth. Не запускати двічі через
+React StrictMode: використати єдиний navigation coordinator або deduplicate
+promise за ключем userId/schemeId/mode. Не викликати closeScheme з cleanup
+кожного render/effect: це може зняти чинний lease. При виході з route викликати
+closeScheme після підтвердження, що немає dirty. Browser Back теж має проходити
+через navigation guard або показувати підтвердження втрати локальних змін.
+При закритті браузера lease закінчиться сам; не покладатися на async unload.
+Додати beforeunload лише коли dirty (браузер показує стандартне попередження).
+
+Приклад клієнтського компонента оболонки (імпорти власних UI адаптувати):
+function SchemeShell(){
+ const ready=useAccessStore(s=>s.schemeReady);
+ const phase=useAccessStore(s=>s.phase);
+ const read=useCan(P.SCHEME_READ);
+ const canvasRead=useCan(P.CANVAS_READ);
+ const edit=useCanEdit();
+ return <><ModeStatus/>{ready&&read&&canvasRead?<><ViewerToolbar/>{edit&&<EditorToolbar/>}<EditorCanvas editable={edit}/></>:<div>{phase==='loading'?'Завантаження...':'Полотно недоступне'}</div>}</>;
+}
+Кнопки у списку альбому: row.canView та row.canEdit з GET /albums/:id/schemes.
+Не використовувати /access/me для визначення права редагувати конкретну схему.
+Кнопка «Редагувати» лише означає право спробувати отримати lease.
+
+4. ПРИКЛАДИ UI
+<Can permission={P.CARD_READ}><NodeInfoCard readOnly={!edit}/></Can>
+<AccessButton permission={P.SCHEME_UPDATE} editorOnly onClick={()=>saveScheme().catch(showError)}>Зберегти</AccessButton>
+<AccessButton permission={P.ATTACHMENT_MANAGE} editorOnly onClick={addAttachment}>Додати вкладення</AccessButton>
+<Can permission={P.LIBRARY_MANAGE} scope="user"><LibraryAdminTab/></Can>
+<Can permission={P.ACCESS_GRANT} scope="user"><GrantRoleButton/></Can>
+Адмін-дозволи /access/me — лише видимість UI. Цільові scope та типи перевіряє API.
+Не показувати секретні поля лише через CSS; сервер має їх не повертати.
+
+5. WEBSOCKET, VISIBILITY, ПОМИЛКИ
+Підключити в існуючому клієнтському socket lifecycle:
+const onUpdate=()=>{void loadUserAccess().catch(showError);void refreshSchemeAccess();};
+socket.on('update',onUpdate);
+document.addEventListener('visibilitychange',onVisibility);
+window.addEventListener('focus',onVisibility);
+Cleanup: socket.off('update',onUpdate), removeEventListener з тими ж функціями.
+Якщо update часто приходить через звичайні зміни документів — фільтрувати
+події access/lock за погодженим форматом; debounce 200–500ms за потреби.
+Не довіряти permissions з socket payload. Повторно читати API.
+При зміні прав card.read/attachment.read очистити відповідні кеші/відкриті
+модалки; якщо snapshot містить такі поля, приховати полотно до повторного GET.
+При dirty не робити автоматичне перезавантаження; заблокувати UI і вирішити
+збереження локальної копії згідно політики підприємства. Не експортувати
+захищені дані автоматично після відкликання доступу.
+401: завершити auth session; 403: оновити permissions, не повторювати операцію.
+SCHEME_LOCKED: показати holder.username та запропонувати перегляд.
+LOCK_LOST/LOCK_EXPIRED: вимкнути редагування, зберегти локальний стан до рішення.
+REVISION_CONFLICT: порівняти серверну версію; не overwrite.
+NETWORK_UNKNOWN: невідомий результат, перевірити серверний стан.
+RESOURCE_BUSY: повторити читання з backoff; не повторювати save наосліп.
+
+6. КОНТРАКТ ДЛЯ ЧАСТИНИ 04
+Усі користувацькі мутації через guarded(handler,{permissions:[...]});
+markDirty викликати перед синхронною мутацією після перевірки, або в одному
+централізованому mutation wrapper. Під час saving усі мутації заборонені.
+Не запускати drag/transform під час save; якщо lease втрачено посеред drag,
+скасувати drag та відновити позицію зі store. Не блокувати pan/zoom/select.
+Захистити прямі store mutations, keyboard shortcuts, import, undo/redo,
+контекстні меню та модальні форми. Асинхронні команди мають перевіряти
+schemeId, lease token і canEditNow після await. Не використовувати raw handler
+як публічний export. Службова hydration відокремлена від import.
+Збереження тільки через session.saveScheme; не залишати старий PUT без lock.
+Для видалення схеми потрібні EDIT + scheme.delete + lease + revision;
+реалізувати в частині 04 через аналогічну серіалізацію save та remove API.
+
+7. ПЕРЕВІРКИ
+- Reader GLOBAL: лише view, acquire не викликається.
+- Editor власного цеху: view без lease; editor з lease.
+- Editor чужого цеху: view або відмова згідно scheme.read.
+- Дві вкладки: друга показує holder; токен не спільний.
+- Після 30 с heartbeat; після втрати мережі редагування зупиняється.
+- Після sleep/background: deadline перевіряється у кожній команді.
+- Save з revision N -> N+1; другий save не паралельний.
+- Втрата відповіді save: dirty залишається, автоматичний retry відсутній.
+- Перехід на іншу схему: старі permissions скидаються до GET.
+- Новий permission: useCan('approval.review') без зміни store.
+- Logout: права та snapshot очищені, lease release best effort.
+- Прямий HTTP: сервер відхиляє заборонену операцію незалежно від UI.
+
+8. МЕЖІ ГОТОВНОСТІ
+Модуль використовує точні маршрути та поля частини 02. Один активний документ
+на вкладку, без persist, без frontend policy за цехами. Не є заміною API.
+Потрібно адаптувати auth transport, 3 canvas adapters, route lifecycle,
+обробку помилок та очищення захищених полів під фактичний snapshot.
+Heartbeat 30s, локальний запас 5s — консервативна UX політика, Oracle є
+авторитетом. Після невдалого heartbeat автоматично не відновлюємо редактор.
+Не реалізовано offline editing, автоматичне merge, multi-document tabs.
+Пакет не запускався у фактичному Next.js застосунку або на Oracle.

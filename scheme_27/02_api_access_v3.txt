@@ -1,0 +1,436 @@
+ACCESS SYSTEM v3.0 — АЛЬБОМ СХЕМ
+Частина 02/05 — Node.js + Express + Oracle 21c
+Самодостатній модуль API. JavaScript ESM, Node 20+, Express 4/5, node-oracledb.
+Контракт: 01_oracle_access_v3_final.txt. Не використовувати старі access middleware.
+
+1. ВСТАНОВЛЕННЯ
+npm install express oracledb
+package.json: "type": "module" (або адаптувати imports до CommonJS).
+Структура src/features/access/{db,errors,repository,service,middleware,routes,admin}.js
+Підключити наявний authenticate, який перевіряє підпис/issuer/audience/expiry токена
+і встановлює req.auth.userId з авторитетного активного облікового запису.
+Не приймати userId актора з body/header. При деактивації облікового запису
+наявний authenticate повинен відмовляти навіть за чинного токена.
+Нижче файли розділені маркерами. Використати існуючий pool, не створювати другий.
+
+=== errors.js ===
+export class ApiError extends Error {
+  constructor(status, code, details) { super(code); this.status=status; this.code=code; this.details=details; }
+}
+export const deny = () => { throw new ApiError(403,'ACCESS_DENIED'); };
+export function id(value) {
+  if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value)) || Number(value)<1)
+    throw new ApiError(400,'INVALID_ID');
+  return Number(value);
+}
+export function revision(value) {
+  if (!Number.isSafeInteger(value)||value<0) throw new ApiError(400,'INVALID_REVISION');
+  return value;
+}
+export function token(req) {
+  const t=req.get('X-Edit-Lock');
+  if (!t || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) throw new ApiError(400,'INVALID_TOKEN');
+  return t;
+}
+export const wrap = fn => (req,res,next) => Promise.resolve().then(()=>fn(req,res,next)).catch(next);
+export function errorHandler(err,req,res,next) {
+  if(res.headersSent) return next(err);
+  const oracle={20001:[404,'SCHEME_NOT_FOUND'],20002:[403,'ACCESS_DENIED'],20003:[400,'INVALID_TOKEN'],20004:[409,'SCHEME_LOCKED'],20005:[409,'LOCK_LOST'],20006:[409,'REVISION_CONFLICT'],30006:[503,'RESOURCE_BUSY'],54:[503,'RESOURCE_BUSY'],1:[409,'DUPLICATE']};
+  const mapped=oracle[err.errorNum];
+  const status=err instanceof ApiError?err.status:mapped?.[0]??(err.type==='entity.too.large'?413:err.type==='entity.parse.failed'?400:500);
+  const code=err instanceof ApiError?err.code:mapped?.[1]??(status===413?'PAYLOAD_TOO_LARGE':status===400?'INVALID_JSON':'INTERNAL_ERROR');
+  if(status>=500) console.error('API error',code,err.errorNum); // не логувати token/snapshot
+  res.status(status).json({code,...(err instanceof ApiError&&err.details?{details:err.details}:{})});
+}
+
+=== db.js ===
+import oracledb from 'oracledb';
+export const query = async (c,sql,binds={}) => (await c.execute(sql,binds,{outFormat:oracledb.OUT_FORMAT_OBJECT,autoCommit:false})).rows;
+export const exec = (c,sql,binds={}) => c.execute(sql,binds,{autoCommit:false});
+export function database(pool) {
+  async function run(fn,write) {
+    const c=await pool.getConnection();
+    try { const result=await fn(c); if(write) await c.commit(); return result; }
+    catch(e){ try{await c.rollback();}catch{} throw e; }
+    finally{await c.close();}
+  }
+  return {read:fn=>run(fn,false),tx:fn=>run(fn,true)};
+}
+
+=== repository.js ===
+import {query,exec} from './db.js';
+import {deny,ApiError} from './errors.js';
+export const EDIT=['scheme.read','canvas.edit','scheme.update'];
+export function requireAll(actual,required){if(!required.every(p=>actual.includes(p))) deny();}
+export async function schemePermissions(c,userId,schemeId){
+  return (await query(c,`SELECT DISTINCT PERMISSION_CODE FROM ACCESS_V_SCHEME_PERMISSION WHERE USER_ID=:userId AND SCHEME_ID=:schemeId`,{userId,schemeId})).map(r=>r.PERMISSION_CODE);
+}
+export async function grants(c,userId){return query(c,`SELECT * FROM ACCESS_V_GRANT WHERE USER_ID=:userId`,{userId});}
+export async function me(c,userId){const g=await grants(c,userId);return {userId,roles:[...new Set(g.map(x=>x.ROLE_CODE))],permissions:[...new Set(g.map(x=>x.PERMISSION_CODE))]};}
+export async function resource(c,schemeId){const [r]=await query(c,`SELECT * FROM ACCESS_V_SCHEME WHERE ID=:schemeId`,{schemeId});if(!r)throw new ApiError(404,'SCHEME_NOT_FOUND');return r;}
+export async function lockInfo(c,schemeId){const [r]=await query(c,`SELECT USER_ID, TO_CHAR(EXPIRES_AT AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') EXPIRES_AT FROM ACCESS_SCHEME_LOCK WHERE SCHEME_ID=:schemeId AND EXPIRES_AT>SYSTIMESTAMP`,{schemeId});return r?{userId:r.USER_ID,expiresAt:r.EXPIRES_AT}:null;}
+const calls={acquire:'acquire',renew:'renew',release:'release_lock',assert:'assert_write',bump:'bump_revision'};
+export async function lease(c,operation,schemeId,userId,lockToken,rev){
+  const name=calls[operation];if(!name)throw new Error('Unknown lease operation');
+  const withRevision=operation==='assert'||operation==='bump';
+  await exec(c,`BEGIN ACCESS_LOCK_PKG.${name}(:schemeId,:userId,:lockToken${withRevision?',:rev':''}); END;`,{schemeId,userId,lockToken,...(withRevision?{rev}:{})});
+}
+export async function listSchemes(c,userId,albumId,offset,limit){
+  return query(c,`SELECT s.ID,s.ALBUM_ID,s.REVISION, CASE WHEN (SELECT COUNT(DISTINCT p.PERMISSION_CODE) FROM ACCESS_V_SCHEME_PERMISSION p WHERE p.USER_ID=:userId AND p.SCHEME_ID=s.ID AND p.PERMISSION_CODE IN ('scheme.read','canvas.edit','scheme.update'))=3 THEN 1 ELSE 0 END CAN_EDIT FROM ACCESS_V_SCHEME s WHERE s.ALBUM_ID=:albumId AND EXISTS (SELECT 1 FROM ACCESS_V_SCHEME_PERMISSION p WHERE p.USER_ID=:userId AND p.SCHEME_ID=s.ID AND p.PERMISSION_CODE='scheme.read') ORDER BY s.ID OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY`,{userId,albumId,offset,limit});
+}
+export async function albumPermissions(c,userId,albumId){
+ return (await query(c,`SELECT DISTINCT g.PERMISSION_CODE FROM ACCESS_V_GRANT g JOIN ACCESS_ALBUM_RESOURCE a ON a.ID=:albumId JOIN ACCESS_V_ACTIVE_TYPE t ON t.ID=a.SCHEME_TYPE_ID JOIN ACCESS_ORG_UNIT d ON d.ID=a.DIVISION_ID AND d.ACTIVE=1 AND d.ORG_KIND='DIVISION' LEFT JOIN ACCESS_ORG_UNIT u ON u.ID=a.UNIT_ID WHERE g.USER_ID=:userId AND (a.UNIT_ID IS NULL OR (u.ACTIVE=1 AND u.ORG_KIND='UNIT' AND u.PARENT_ID=d.ID)) AND (g.SCHEME_TYPE_ID IS NULL OR EXISTS (SELECT 1 FROM ACCESS_V_TYPE_PATH h WHERE h.ANCESTOR_ID=g.SCHEME_TYPE_ID AND h.DESCENDANT_ID=a.SCHEME_TYPE_ID)) AND (g.SCOPE_TYPE='GLOBAL' OR (g.SCOPE_TYPE='DIVISION' AND g.SCOPE_ID=a.DIVISION_ID) OR (g.SCOPE_TYPE='UNIT' AND g.SCOPE_ID=a.UNIT_ID) OR (g.SCOPE_TYPE='ALBUM' AND g.SCOPE_ID=a.ID))`,{userId,albumId})).map(x=>x.PERMISSION_CODE);
+}
+
+=== middleware.js ===
+import {wrap,id,ApiError} from './errors.js';
+import {schemePermissions,requireAll} from './repository.js';
+export function actor(req){if(!req.auth?.userId)throw new ApiError(401,'UNAUTHENTICATED');return id(req.auth.userId);}
+export function requireSchemeAccess(db,...permissions){return wrap(async(req,res,next)=>{
+  const userId=actor(req),schemeId=id(req.params.schemeId);
+  const actual=await db.read(c=>schemePermissions(c,userId,schemeId));
+  requireAll(actual,permissions);req.access={userId,schemeId,permissions:actual};next();
+});}
+// Новий permission: передати його код у middleware. Немає whitelist ролей.
+// Для запису middleware не замінює повторну перевірку всередині транзакції.
+
+=== service.js ===
+import {randomUUID} from 'node:crypto';
+import {ApiError,deny} from './errors.js';
+import * as r from './repository.js';
+import {exec,query} from './db.js';
+export function createService(db,business){
+ return {
+  me:userId=>db.read(c=>r.me(c,userId)),
+  access:(userId,schemeId)=>db.read(async c=>{const permissions=await r.schemePermissions(c,userId,schemeId);r.requireAll(permissions,['scheme.read']);return {schemeId,permissions};}),
+  list:(userId,albumId,offset,limit)=>db.read(async c=>(await r.listSchemes(c,userId,albumId,offset,limit)).map(x=>({schemeId:x.ID,albumId:x.ALBUM_ID,revision:x.REVISION,canView:true,canEdit:x.CAN_EDIT===1}))),
+  get:(userId,schemeId)=>db.read(async c=>{
+   // Один узгоджений read-only snapshot Oracle для даних і revision.
+   await exec(c,'SET TRANSACTION READ ONLY');
+   const permissions=await r.schemePermissions(c,userId,schemeId);r.requireAll(permissions,['scheme.read']);
+   const meta=await r.resource(c,schemeId);
+   const snapshot=await business.readSnapshot(c,schemeId,permissions);
+   return {schemeId,snapshot,revision:meta.REVISION,access:{permissions}};
+  }),
+  acquire:async(userId,schemeId)=>{
+   const lockToken=randomUUID();
+   try{return await db.tx(async c=>{await r.lease(c,'acquire',schemeId,userId,lockToken);const info=await r.lockInfo(c,schemeId);return {lockToken,expiresAt:info.expiresAt,revision:(await r.resource(c,schemeId)).REVISION};});}
+   catch(e){if(e.errorNum!==20004)throw e;
+    const holder=await db.read(async c=>{r.requireAll(await r.schemePermissions(c,userId,schemeId),['scheme.read']);const info=await r.lockInfo(c,schemeId);return info?{...info,username:await business.displayName(c,info.userId)}:null;});
+    throw new ApiError(409,'SCHEME_LOCKED',{holder});}
+  },
+  renew:(userId,schemeId,lockToken)=>db.tx(async c=>{await r.lease(c,'renew',schemeId,userId,lockToken);return {expiresAt:(await r.lockInfo(c,schemeId)).expiresAt};}),
+  release:(userId,schemeId,lockToken)=>db.tx(c=>r.lease(c,'release',schemeId,userId,lockToken)),
+  save:(userId,schemeId,lockToken,rev,snapshot)=>db.tx(async c=>{
+   await r.lease(c,'assert',schemeId,userId,lockToken,rev);
+   const permissions=await r.schemePermissions(c,userId,schemeId);r.requireAll(permissions,r.EDIT);
+   const old=await business.readFullSnapshot(c,schemeId);
+   // Адаптер повинен відхиляти невідомі поля, чужі ID, зміну scope, невірні зв'язки.
+   // Повертає нормалізований snapshot та фактичні зміни захищених підресурсів.
+   const change=await business.validateChange(c,{schemeId,old,snapshot,userId});
+   const required=[...r.EDIT];
+   if(change.cardsChanged)required.push('card.update');
+   if(change.attachmentsChanged)required.push('attachment.manage');
+   r.requireAll(permissions,required);
+   await business.writeSnapshotAndIndex(c,schemeId,change.snapshot,userId);
+   r.requireAll(await r.schemePermissions(c,userId,schemeId),required);
+   await r.lease(c,'bump',schemeId,userId,lockToken,rev);
+   return {schemeId,revision:rev+1};
+  }),
+  remove:(userId,schemeId,lockToken,rev)=>db.tx(async c=>{
+   await r.lease(c,'assert',schemeId,userId,lockToken,rev);
+   r.requireAll(await r.schemePermissions(c,userId,schemeId),['scheme.delete']);
+   await business.deleteScheme(c,schemeId,userId);
+   r.requireAll(await r.schemePermissions(c,userId,schemeId),['scheme.delete']);
+   await r.lease(c,'assert',schemeId,userId,lockToken,rev);
+   await exec(c,'DELETE FROM ACCESS_SCHEME_RESOURCE WHERE ID=:schemeId',{schemeId});
+  }),
+  create:(userId,albumId,input)=>db.tx(async c=>{
+   // Спільний admin mutex із переміщенням альбому/зміною scope.
+   await query(c,"SELECT ID FROM ACCESS_ROLE WHERE CODE='super_administrator' FOR UPDATE WAIT 5");
+   r.requireAll(await r.albumPermissions(c,userId,albumId),['scheme.create']);
+   const schemeId=await business.createScheme(c,albumId,input,userId);
+   await exec(c,'INSERT INTO ACCESS_SCHEME_RESOURCE(ID,ALBUM_ID) VALUES(:schemeId,:albumId)',{schemeId,albumId});
+   return {schemeId,revision:0};
+  })
+ };
+}
+
+=== routes.js ===
+import express from 'express';
+import {actor} from './middleware.js';
+import {wrap,id,revision,token,ApiError} from './errors.js';
+export function accessRoutes(authenticate,s){
+ const router=express.Router();router.use(authenticate);router.use((req,res,next)=>{res.set('Cache-Control','no-store');next();});
+ router.get('/access/me',wrap(async(req,res)=>res.json(await s.me(actor(req)))));
+ router.get('/albums/:albumId/schemes',wrap(async(req,res)=>{
+  const offset=Number(req.query.offset??0),limit=Number(req.query.limit??50);
+  if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)throw new ApiError(400,'INVALID_PAGINATION');
+  res.json(await s.list(actor(req),id(req.params.albumId),offset,limit));
+ }));
+ router.post('/albums/:albumId/schemes',wrap(async(req,res)=>res.status(201).json(await s.create(actor(req),id(req.params.albumId),req.body))));
+ router.get('/schemes/:schemeId/access',wrap(async(req,res)=>res.json(await s.access(actor(req),id(req.params.schemeId)))));
+ router.get('/schemes/:schemeId',wrap(async(req,res)=>res.json(await s.get(actor(req),id(req.params.schemeId)))));
+ router.post('/schemes/:schemeId/lock',wrap(async(req,res)=>res.status(201).json(await s.acquire(actor(req),id(req.params.schemeId)))));
+ router.put('/schemes/:schemeId/lock',wrap(async(req,res)=>res.json(await s.renew(actor(req),id(req.params.schemeId),token(req)))));
+ router.delete('/schemes/:schemeId/lock',wrap(async(req,res)=>{await s.release(actor(req),id(req.params.schemeId),token(req));res.sendStatus(204);}));
+ router.put('/schemes/:schemeId',wrap(async(req,res)=>{
+  if(!req.body?.snapshot||typeof req.body.snapshot!=='object'||Array.isArray(req.body.snapshot))throw new ApiError(400,'INVALID_SNAPSHOT');
+  res.json(await s.save(actor(req),id(req.params.schemeId),token(req),revision(req.body.revision),req.body.snapshot));
+ }));
+ router.delete('/schemes/:schemeId',wrap(async(req,res)=>{await s.remove(actor(req),id(req.params.schemeId),token(req),revision(req.body?.revision));res.sendStatus(204);}));
+ return router;
+}
+
+2. ADMIN API — безпечна базова політика
+Локальний administrator: лише reader/editor, membership у цільовій області,
+одне призначення актора покриває scope, тип та весь строк. Для простоти
+локальне делегування обмежуємо DIVISION/UNIT (не ALBUM/SCHEME); глобальний
+superadmin може видавати всі scope. Кастомні ролі — лише global superadmin.
+Роль superadmin не видаємо через HTTP: bootstrap/відкликання тільки DBA
+у maintenance з аудитом, щоб не втратити останнього адміністратора.
+Для глобального asset library.manage потрібен GLOBAL без обмеження типу.
+
+=== admin.js ===
+import express from 'express';
+import {query,exec} from './db.js';
+import {wrap,id,deny,ApiError} from './errors.js';
+import {actor} from './middleware.js';
+import {grants} from './repository.js';
+import oracledb from 'oracledb';
+const bad=()=>{throw new ApiError(400,'INVALID_ASSIGNMENT');};
+const mutex=c=>query(c,"SELECT ID FROM ACCESS_ROLE WHERE CODE='super_administrator' FOR UPDATE WAIT 5");
+const isSuper=(g,p)=>g.some(x=>x.ROLE_CODE==='super_administrator'&&x.SCOPE_TYPE==='GLOBAL'&&x.SCHEME_TYPE_ID===null&&x.PERMISSION_CODE===p);
+async function audit(c,actorId,action,details,target=null,assignment=null,role=null){
+ await exec(c,`INSERT INTO ACCESS_AUDIT(ACTOR_USER_ID,TARGET_USER_ID,ACTION,ASSIGNMENT_ID,ROLE_CODE,DETAILS_JSON) VALUES(:actorId,:target,:action,:assignment,:role,:details)`,{actorId,target,action,assignment,role,details:{val:JSON.stringify(details),type:oracledb.CLOB}});
+}
+async function targetScope(c,kind,scopeId){
+ if(kind==='GLOBAL'){if(scopeId!==null)bad();return {division:null,unit:null};}
+ if(kind==='DIVISION'||kind==='UNIT'){
+  const [o]=await query(c,`SELECT o.ID,o.PARENT_ID FROM ACCESS_ORG_UNIT o LEFT JOIN ACCESS_ORG_UNIT d ON d.ID=o.PARENT_ID WHERE o.ID=:scopeId AND o.ORG_KIND=:kind AND o.ACTIVE=1 AND (o.ORG_KIND='DIVISION' OR (d.ACTIVE=1 AND d.ORG_KIND='DIVISION'))`,{scopeId,kind});
+  if(!o)bad();return {division:kind==='DIVISION'?o.ID:o.PARENT_ID,unit:kind==='UNIT'?o.ID:null};
+ }
+ if(kind==='ALBUM'||kind==='SCHEME'){
+  const sql=kind==='ALBUM'?`SELECT a.DIVISION_ID,a.UNIT_ID,a.SCHEME_TYPE_ID FROM ACCESS_ALBUM_RESOURCE a WHERE a.ID=:scopeId`:`SELECT DIVISION_ID,UNIT_ID,SCHEME_TYPE_ID FROM ACCESS_V_SCHEME WHERE ID=:scopeId`;
+  const [o]=await query(c,sql,{scopeId});if(!o)bad();
+  await targetScope(c,'DIVISION',o.DIVISION_ID);
+  if(o.UNIT_ID!==null){const u=await targetScope(c,'UNIT',o.UNIT_ID);if(u.division!==o.DIVISION_ID)bad();}
+  if(!(await query(c,'SELECT ID FROM ACCESS_V_ACTIVE_TYPE WHERE ID=:t',{t:o.SCHEME_TYPE_ID})).length)bad();
+  return {division:o.DIVISION_ID,unit:o.UNIT_ID,type:o.SCHEME_TYPE_ID};
+ }bad();
+}
+async function typeCovers(c,parent,child){if(parent===null)return true;if(child===null)return false;return (await query(c,'SELECT 1 FROM ACCESS_V_TYPE_PATH WHERE ANCESTOR_ID=:parent AND DESCENDANT_ID=:child',{parent,child})).length>0;}
+async function authorizeTarget(c,g,permission,a,scope){
+ if(a.ROLE_CODE==='super_administrator')deny();
+ if(isSuper(g,permission))return;
+ if(!['reader','editor'].includes(a.ROLE_CODE)||!['DIVISION','UNIT'].includes(a.SCOPE_TYPE))deny();
+ const member=await query(c,`SELECT 1 FROM ACCESS_USER_ORG m JOIN ACCESS_ORG_UNIT o ON o.ID=m.ORG_UNIT_ID AND o.ACTIVE=1 WHERE m.USER_ID=:u AND m.ACTIVE=1 AND (o.ID=:s OR (:kind='DIVISION' AND o.ORG_KIND='UNIT' AND o.PARENT_ID=:s))`,{u:a.USER_ID,s:a.SCOPE_ID,kind:a.SCOPE_TYPE});
+ if(!member.length)deny();
+ for(const x of g){
+  if(x.PERMISSION_CODE!==permission)continue;
+  if(!(x.SCOPE_TYPE==='GLOBAL'||(x.SCOPE_TYPE==='DIVISION'&&x.SCOPE_ID===scope.division)||(x.SCOPE_TYPE==='UNIT'&&x.SCOPE_ID===scope.unit)))continue;
+  if(!(await typeCovers(c,x.SCHEME_TYPE_ID,a.SCHEME_TYPE_ID)))continue;
+  // Для grant: строк не довший за чинний grant актора. Oracle порівнює UTC.
+  if(permission==='access.assignments.grant'){
+   const ok=await query(c,`SELECT ID FROM ACCESS_ASSIGNMENT WHERE ID=:id AND (:until IS NOT NULL OR VALID_TO IS NULL) AND (VALID_TO IS NULL OR VALID_TO>=TO_TIMESTAMP(:until,'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"'))`,{id:x.ASSIGNMENT_ID,until:a.UNTIL});if(!ok.length)continue;
+  }
+  return;
+ }deny();
+}
+function utc(v){if(v==null)return null;if(typeof v!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v)||!Number.isFinite(Date.parse(v))||new Date(v).toISOString()!==v)bad();return v;}
+export function adminRoutes(authenticate,db,business){
+ const router=express.Router();router.use(authenticate);router.use((req,res,next)=>{res.set('Cache-Control','no-store');next();});
+ router.get('/catalog',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  const g=await grants(c,actor(req));if(!g.some(x=>['access.assignments.read','access.assignments.grant','access.roles.manage'].includes(x.PERMISSION_CODE)))deny();
+  return {roles:await query(c,'SELECT ID,CODE,TITLE,IS_SYSTEM,ACTIVE FROM ACCESS_ROLE ORDER BY TITLE'),groups:await query(c,'SELECT * FROM ACCESS_PERMISSION_GROUP ORDER BY SORT_ORDER,ID'),permissions:await query(c,'SELECT * FROM ACCESS_PERMISSION ORDER BY SORT_ORDER,ID'),types:await query(c,'SELECT * FROM ACCESS_SCHEME_TYPE ORDER BY TITLE')};
+ }))));
+ router.post('/assignments',wrap(async(req,res)=>res.status(201).json(await db.tx(async c=>{
+  const who=actor(req);await mutex(c);const g=await grants(c,who);const b=req.body??{};
+  const a={USER_ID:id(b.userId),ROLE_ID:id(b.roleId),SCOPE_TYPE:b.scopeType,SCOPE_ID:b.scopeId==null?null:id(b.scopeId),SCHEME_TYPE_ID:b.schemeTypeId==null?null:id(b.schemeTypeId),UNTIL:utc(b.validTo)};
+  const [role]=await query(c,'SELECT CODE FROM ACCESS_ROLE WHERE ID=:r AND ACTIVE=1',{r:a.ROLE_ID});if(!role)bad();a.ROLE_CODE=role.CODE;
+  const scope=await targetScope(c,a.SCOPE_TYPE,a.SCOPE_ID);
+  if(a.SCHEME_TYPE_ID!==null&&!(await query(c,'SELECT ID FROM ACCESS_V_ACTIVE_TYPE WHERE ID=:t',{t:a.SCHEME_TYPE_ID})).length)bad();
+  await authorizeTarget(c,g,'access.assignments.grant',a,scope);
+  if(!await business.userExists(c,a.USER_ID))bad();
+  if(a.UNTIL!==null&&Date.parse(a.UNTIL)<=Date.now())bad();
+  const result=await exec(c,`INSERT INTO ACCESS_ASSIGNMENT(USER_ID,ROLE_ID,SCHEME_TYPE_ID,SCOPE_TYPE,SCOPE_ID,VALID_TO,CREATED_BY) VALUES(:u,:r,:t,:k,:s,TO_TIMESTAMP(:until,'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"'),:who) RETURNING ID INTO :out`,{u:a.USER_ID,r:a.ROLE_ID,t:a.SCHEME_TYPE_ID,k:a.SCOPE_TYPE,s:a.SCOPE_ID,until:a.UNTIL,who,out:{dir:oracledb.BIND_OUT,type:oracledb.NUMBER}});
+  const assignmentId=result.outBinds.out[0];await audit(c,who,'GRANT',a,a.USER_ID,assignmentId,a.ROLE_CODE);return {assignmentId};
+ }))));
+ router.delete('/assignments/:assignmentId',wrap(async(req,res)=>{await db.tx(async c=>{
+  const who=actor(req),assignmentId=id(req.params.assignmentId);await mutex(c);const g=await grants(c,who);
+  const [a]=await query(c,`SELECT a.*,r.CODE ROLE_CODE FROM ACCESS_ASSIGNMENT a JOIN ACCESS_ROLE r ON r.ID=a.ROLE_ID WHERE a.ID=:assignmentId AND a.ACTIVE=1`,{assignmentId});if(!a)throw new ApiError(404,'ASSIGNMENT_NOT_FOUND');
+  await authorizeTarget(c,g,'access.assignments.revoke',a,await targetScope(c,a.SCOPE_TYPE,a.SCOPE_ID));
+  await exec(c,`UPDATE ACCESS_ASSIGNMENT SET ACTIVE=0,REVOKED_AT=SYS_EXTRACT_UTC(SYSTIMESTAMP),REVOKED_BY=:who WHERE ID=:assignmentId`,{who,assignmentId});
+  await audit(c,who,'REVOKE',{assignmentId},a.USER_ID,assignmentId,a.ROLE_CODE);
+ });res.sendStatus(204);}));
+ router.get('/users/:userId/assignments',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  const g=await grants(c,actor(req)),userId=id(req.params.userId);
+  if(!g.some(x=>x.PERMISSION_CODE==='access.assignments.read'))deny();
+  const rows=await query(c,`SELECT a.*,r.CODE ROLE_CODE FROM ACCESS_ASSIGNMENT a JOIN ACCESS_ROLE r ON r.ID=a.ROLE_ID WHERE a.USER_ID=:userId ORDER BY a.ID DESC`,{userId});
+  if(isSuper(g,'access.assignments.read'))return rows;
+  const visible=[];for(const a of rows){try{await authorizeTarget(c,g,'access.assignments.read',a,await targetScope(c,a.SCOPE_TYPE,a.SCOPE_ID));visible.push(a);}catch(e){if(!(e instanceof ApiError)||![400,403].includes(e.status))throw e;}}return visible;
+ }))));
+ router.post('/roles',wrap(async(req,res)=>res.status(201).json(await db.tx(async c=>{
+  const who=actor(req);await mutex(c);if(!isSuper(await grants(c,who),'access.roles.manage'))deny();
+  const {code,title,permissions}=req.body??{};if(typeof code!=='string'||!/^[a-z][a-z0-9_]{1,63}$/.test(code)||typeof title!=='string'||!title.trim()||title.length>200||!Array.isArray(permissions)||permissions.length>500||!permissions.length)bad();
+  const result=await exec(c,'INSERT INTO ACCESS_ROLE(CODE,TITLE,IS_SYSTEM) VALUES(:code,:title,0) RETURNING ID INTO :out',{code,title,out:{dir:oracledb.BIND_OUT,type:oracledb.NUMBER}});const roleId=result.outBinds.out[0];
+  await setRolePermissions(c,roleId,permissions);await audit(c,who,'ROLE_CREATE',{roleId,permissions},null,null,code);return {roleId};
+ }))));
+ router.put('/roles/:roleId/permissions',wrap(async(req,res)=>{await db.tx(async c=>{
+  const who=actor(req),roleId=id(req.params.roleId);await mutex(c);if(!isSuper(await grants(c,who),'access.roles.manage'))deny();
+  const [role]=await query(c,'SELECT CODE FROM ACCESS_ROLE WHERE ID=:roleId AND IS_SYSTEM=0 AND ACTIVE=1',{roleId});if(!role)deny();
+  const before=await query(c,'SELECT PERMISSION_ID FROM ACCESS_ROLE_PERMISSION WHERE ROLE_ID=:roleId',{roleId});
+  await setRolePermissions(c,roleId,req.body?.permissions);await audit(c,who,'ROLE_PERMISSIONS',{before:before.map(x=>x.PERMISSION_ID),after:req.body.permissions},null,null,role.CODE);
+ });res.sendStatus(204);}));
+ router.delete('/roles/:roleId',wrap(async(req,res)=>{await db.tx(async c=>{
+  const who=actor(req),roleId=id(req.params.roleId);await mutex(c);if(!isSuper(await grants(c,who),'access.roles.manage'))deny();
+  const [role]=await query(c,'SELECT CODE FROM ACCESS_ROLE WHERE ID=:roleId AND IS_SYSTEM=0 AND ACTIVE=1',{roleId});if(!role)deny();
+  await exec(c,'UPDATE ACCESS_ROLE SET ACTIVE=0 WHERE ID=:roleId',{roleId});await audit(c,who,'ROLE_DISABLE',{roleId},null,null,role.CODE);
+ });res.sendStatus(204);}));
+ return router;
+}
+async function setRolePermissions(c,roleId,permissions){
+ if(!Array.isArray(permissions)||permissions.length>500||!permissions.length)bad();
+ const ids=[...new Set(permissions.map(id))];
+ await exec(c,'DELETE FROM ACCESS_ROLE_PERMISSION WHERE ROLE_ID=:roleId',{roleId});
+ // Рідкісна admin-операція; не на шляху звичайного читання.
+ for(const permissionId of ids){const [p]=await query(c,'SELECT CODE FROM ACCESS_PERMISSION WHERE ID=:permissionId',{permissionId});if(!p)bad();
+  // Кастомні ролі не отримують повноважень делегування або керування ролями.
+  if(p.CODE.startsWith('access.'))deny();
+  await exec(c,'INSERT INTO ACCESS_ROLE_PERMISSION(ROLE_ID,PERMISSION_ID) VALUES(:roleId,:permissionId)',{roleId,permissionId});}
+}
+
+3. АДАПТЕР БІЗНЕС-ДАНИХ — обов'язкова точка інтеграції
+Фактичні таблиці snapshot, doc_object, doc_object_attribute, doc_link, users
+не надані. Не вигадуємо SQL, який може пошкодити дані. Наступний файл
+забезпечує fail-closed контракт: застосунок не запуститься без адаптерів.
+=== business.js ===
+export function createBusiness(impl){
+ const required=['readSnapshot','readFullSnapshot','validateChange','writeSnapshotAndIndex','deleteScheme','createScheme','displayName','userExists'];
+ for(const name of required)if(typeof impl?.[name]!=='function')throw new Error('Missing business adapter: '+name);
+ return Object.freeze({...impl});
+}
+
+Реалізація адаптера на основі твоїх наявних repositories:
+readSnapshot(c,schemeId,permissions): повернути snapshot; якщо немає card.read
+або attachment.read, не віддавати відповідні захищені поля. Не віддавати BLOB
+чи URL без перевірки доступу. Для редагування з частковим читанням сервер
+повинен зберігати приховані поля; простіше відмовити у повному save, якщо
+редактор не має необхідних прав читання (реалізувати у validateChange).
+readFullSnapshot(c,schemeId): прочитати повний snapshot, включно з захищеними
+полями, на тому самому connection; тільки для внутрішнього використання.
+validateChange(c,{schemeId,old,snapshot,userId}): сувора схема payload,
+обмеження кількості/розміру об'єктів, finite coordinates, унікальні ID,
+посилання edges/anchors/ZVT/branches/attachments, відсутність чужих DB ID,
+перевірка обладнання та доступності graphic assets. Не довіряти scope,
+owner, version, userId з JSON. Відхилити невідомі поля. Порівняти всі
+захищені поля старого та нового snapshot, включно з видаленням об'єктів,
+щоб повернути {snapshot:normalized,cardsChanged:boolean,attachmentsChanged:boolean}.
+Не брати ці прапорці від клієнта. Перевірити також sheet metadata.
+writeSnapshotAndIndex(c,schemeId,snapshot,userId): запис CLOB/JSON, nodes,
+edges, ZVT, notes, tables, images, attachments та зв'язків атомарно.
+Не робити commit/rollback/close всередині бізнес-методів. Не використовувати
+інше connection або autoCommit. Для draft/stable використовувати поточний
+workflow, revision з ACCESS_SCHEME_RESOURCE є окремим optimistic counter.
+deleteScheme: видалити бізнес-дані, але не ACCESS_SCHEME_RESOURCE (це робить service).
+createScheme: перевірити payload, створити документ у заданому albumId,
+повернути його ID; не створювати access registry вдруге.
+displayName: повернути лише дозволене відображуване ім'я, не персональні дані.
+userExists: перевірити існування та активність користувача.
+
+=== integration.js (приклад підключення до існуючого app) ===
+import express from 'express';
+import {database} from './db.js';
+import {createService} from './service.js';
+import {accessRoutes} from './routes.js';
+import {adminRoutes} from './admin.js';
+import {createBusiness} from './business.js';
+import {errorHandler} from './errors.js';
+export function mountAccess(app,{pool,authenticate,businessAdapters}){
+ const db=database(pool),business=createBusiness(businessAdapters),service=createService(db,business);
+ app.use(express.json({limit:'10mb'})); // узгодити з реальним максимальним snapshot
+ app.use('/api/admin/access',adminRoutes(authenticate,db,business));
+ app.use('/api',accessRoutes(authenticate,service));
+ // errorHandler встановити після ВСІХ routes, не перед ними.
+ return {db,service,errorHandler};
+}
+// app.use(errorHandler) — останній middleware.
+// Видалити старі дублікати routes, інакше вони можуть обходити захист.
+// Якщо auth у cookies — CSRF + SameSite; якщо Bearer — обмежити CORS,
+// дозволити Authorization, Content-Type, X-Edit-Lock лише довіреним origin.
+// HTTPS, rate limits на auth/admin/lock, не логувати Authorization/X-Edit-Lock.
+
+4. ДОДАТКОВІ ENDPOINT ТА РОЗШИРЕННЯ
+GET attachment: requireSchemeAccess(db,'scheme.read','attachment.read'),
+потім SQL із schemeId AND attachmentId; не читати вкладення лише за ID.
+GET card: аналогічно card.read. Усі окремі мутації — через той самий save
+transaction або окремий service з assert/bump та додатковими permissions.
+Новий модуль approval.review: middleware(db,'scheme.read','approval.review'),
+у транзакції lock resource FOR UPDATE WAIT 5, повторно перевірити права,
+перевірити відсутність активного lease, статус і revision, змінити статус,
+підвищити revision. Не викликати assert_write для не-редактора.
+Library global write: grants(c,userId).some(g=>g.PERMISSION_CODE==='library.manage'&&g.SCOPE_TYPE==='GLOBAL'&&g.SCHEME_TYPE_ID===null).
+Library assign: перевірити цільовий активний DIVISION/UNIT та тип графіки
+через targetScope/typeCovers, один grant library.assign повинен покривати
+scope і тип; перевірити asset у бізнес-таблицях, audit у тій самій транзакції.
+Не використовувати /access/me як доказ права на конкретний ресурс.
+У цьому пакеті не реалізовані бізнес-endpoint бібліотеки, пошук користувачів,
+перегляд audit, зміни дерева типів/груп, примусове зняття lease: їх інтеграція
+з реальними даними та UI буде у частині 05. До того часу не відкривати старі
+незахищені маршрути. Для force unlock: лише global superadmin з відповідним
+permission із seed, admin mutex -> resource mutex -> повторна перевірка ->
+DELETE lock -> ACCESS_AUDIT LOCK_OVERRIDE -> commit; не повертати token.
+Зміни типів/груп: DBA maintenance до реалізації API перевірки циклів.
+
+5. КОНТРАКТ FRONTEND (частини 03/04)
+GET /api/access/me -> {userId,roles,permissions} (можливості UI, не глобальні права)
+GET /api/schemes/500/access -> {schemeId,permissions}
+GET /api/schemes/500 -> {schemeId,snapshot,revision,access:{permissions}}
+POST /api/schemes/500/lock -> 201 {lockToken,expiresAt,revision}
+PUT /api/schemes/500/lock + X-Edit-Lock -> {expiresAt}
+DELETE /api/schemes/500/lock + X-Edit-Lock -> 204
+PUT /api/schemes/500 + X-Edit-Lock + {snapshot,revision} -> {schemeId,revision}
+DELETE /api/schemes/500 + X-Edit-Lock + {revision} -> 204
+409 {code:'SCHEME_LOCKED',details:{holder:{userId,username,expiresAt}}}
+401/403/409 LOCK_LOST: вимкнути редагування, не втрачати локальні зміни.
+409 REVISION_CONFLICT: не перезаписувати автоматично; запропонувати reload/export.
+503 RESOURCE_BUSY: обмежений retry з backoff; не повторювати save наосліп.
+Редактор: спочатку acquire, потім GET snapshot (або звірити revision і reload).
+Heartbeat кожні 30 с, TTL 90 с; при невідомому результаті heartbeat не дозволяти
+запис до підтвердження. Token лише в пам'яті вкладки. Release при виході best effort.
+При втраті відповіді acquire lease сам закінчиться; при втраті відповіді save
+перечитати revision та snapshot, не повторювати запис без перевірки.
+WebSocket update: повідомляти про зміну прав/lock після commit, без token.
+Сервер не покладається на доставку WebSocket. Не кешувати permissions на старті.
+
+6. ТЕСТУВАННЯ І ВПРОВАДЖЕННЯ
+1) Виконати SQL частини 01, перевірити USER_ERRORS і наповнити реєстр.
+2) Підключити pool та authenticate. Реалізувати 8 business adapters.
+3) Замінити маршрути читання/запису; перевірити ВСІ старі mutation endpoints.
+4) Два різні connection: одночасний acquire -> один 201, інший 409.
+5) Reader GLOBAL: GET дозволено, acquire/save заборонено.
+6) Editor DIVISION 10 equipment: власний підтип дозволено, чужий цех/тип ні.
+7) Дві вкладки одного userId: різні token, друга отримує 409.
+8) Прострочений lease: старий token не може save/renew, новий acquire працює.
+9) Невірна revision: rollback усіх indexed writes. Помилка посеред write: rollback.
+10) Revoke role: наступний heartbeat/save відхилено; гонка revoke/save описана в 01.
+11) Зміна card/attachment через snapshot без permission -> 403, rollback.
+12) Чужі object/attachment IDs -> відмова; прямий HTTP обходить UI, але не API.
+13) Локальний admin не видає GLOBAL, чужий scope, ширший тип або довший строк.
+14) Кастомна роль не отримує access.*; системні ролі не змінюються через HTTP.
+15) Новий permission у БД повертається без зміни middleware; новий endpoint
+    явно перевіряє його. Групи не дають автоматичного успадкування.
+16) Навантаження: EXPLAIN PLAN views, pool metrics, heartbeat 1 запит/30 с
+    на активну вкладку (PL/SQL всередині виконує кілька SQL). Немає HTTP на drag.
+
+7. МЕЖІ ГОТОВНОСТІ
+Це повний код ядра access API, lease, revision, базового admin API та контрактів.
+Не є готовою заміною невідомих бізнес-repositories: 8 адаптерів обов'язкові.
+SQL/PLSQL не виконано на Oracle 21; перевірити інтеграційними тестами.
+Адмін-політика свідомо консервативна: local admin тільки DIVISION/UNIT,
+superadmin bootstrap через DBA, кастомні ролі без access.*, grant з поточного
+часу (не майбутні призначення), без автоматичного очищення expired assignments.
+Для повторної видачі спочатку revoke старий active assignment. Відкликання
+неактивного/видаленого scope може вимагати DBA maintenance.
+Перед production додати scoped user search, audit list, library endpoints,
+preview впливу зміни ролі, force unlock та UI у частині 05.

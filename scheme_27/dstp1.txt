@@ -1,0 +1,1510 @@
+У твоєму проєкті я б реалізував систему доступів так, щоб **не довелося в кожній кнопці, кожному компоненті Konva та кожній функції перевіряти роль користувача, його цех, unit та інші параметри**.
+
+Враховуючи, що в тебе вже є централізований `canvasController`, `useCanvasStore`, `useAuthStore`, контекстні меню, панель інструментів та адміністративна сторінка, можна суттєво мінімізувати кількість змін.
+
+Я пропоную побудувати систему на п'яти основних механізмах:
+
+| Механізм             | Призначення                                     |
+| -------------------- | ----------------------------------------------- |
+| `useAccessStore`     | Централізоване зберігання ефективних дозволів   |
+| `useCan()`           | Перевірка доступу в React-компонентах           |
+| `<Can>`              | Універсальна обгортка для кнопок, меню, панелей |
+| `guardCommand()`     | Захист функцій у `canvasController`             |
+| `useEditorModeStore` | Розмежування режимів перегляду та редагування   |
+
+При цьому перевірки цеху, unit, типу схеми та призначених ролей виконуватиме API. Фронтенд отримуватиме вже готовий набір дозволів.
+
+## **1. Загальна архітектура**
+
+**Oracle 21 — ACCESS\_\***
+
+Ролі, дозволи, цехи, unit, типи схем
+
+**Node.js API — AccessService**
+
+Розрахунок ефективних дозволів користувача
+
+**useAccessStore**
+
+Єдине джерело дозволів на фронтенді
+
+**UI**
+
+useCan / Can
+
+**canvasController**
+
+guardCommand
+
+**Konva**
+
+draggable / events
+
+**AdminPage**
+
+Доступ до вкладок
+
+Найважливіше архітектурне рішення: **у компонентах фронтенду перевіряємо не назву ролі, а конкретний дозвіл.**
+
+Тобто замість:
+
+```
+if (user.role === "editor") {
+  // ...
+}
+```
+
+Використовуємо:
+
+```
+if (can("scheme.edit")) {
+  // ...
+}
+```
+
+А замість:
+
+```
+if (user.role === "administrator") {
+  // ...
+}
+```
+
+Використовуємо:
+
+```
+if (can("library.manage")) {
+  // ...
+}
+```
+
+Тоді в майбутньому ти зможеш створювати нові функціональні ролі та змінювати їхні дозволи через БД, не змінюючи десятки компонентів Next.js.
+
+## **2. Наскільки детально потрібно розділяти дозволи**
+
+Я б на початковому етапі не створював окремий дозвіл для кожної операції редактора. Це лише ускладнить адміністрування.
+
+Наприклад, переміщення nodes, зміна розміру, поворот, видалення edges, додавання ZVT — усе це можна об'єднати під одним дозволом `scheme.edit`.
+
+Пропоную такий базовий набір:
+
+| Permission          | Що дозволяє                                |
+| ------------------- | ------------------------------------------ |
+| `scheme.view`       | Перегляд схеми                             |
+| `scheme.edit`       | Редагування графічних об'єктів             |
+| `scheme.create`     | Створення схем                             |
+| `scheme.delete`     | Видалення цілої схеми                      |
+| `scheme.approve`    | Затвердження версії схеми                  |
+| `scheme.export`     | Експорт схеми                              |
+| `attachment.view`   | Перегляд вкладень                          |
+| `attachment.manage` | Додавання та видалення вкладень            |
+| `album.manage`      | Управління альбомами                       |
+| `access.manage`     | Видача та відкликання ролей                |
+| `library.manage`    | Управління бібліотекою графічних елементів |
+| `library.assign`    | Прив'язка графічних елементів до цехів     |
+| `audit.view`        | Перегляд журналу дій                       |
+
+У результаті можна формувати різні функціональні ролі.
+
+### **Приклад матриці функціональних ролей**
+
+Приклад налаштувань дозволів, які зберігатимуться в Oracle.
+
+| **Функціонал**             | Reader | Editor | Access admin | Library admin |
+| -------------------------- | ------ | ------ | ------------ | ------------- |
+| Перегляд схем              |        |        |              |               |
+| Редагування схем           |        |        |              |               |
+| Видача ролей               |        |        |              |               |
+| Управління бібліотекою     |        |        |              |               |
+| Прив'язка графіки до цехів |        |        |              |               |
+
+Один користувач може мати одночасно всі чотири ролі, а інший — тільки право адмініструвати бібліотеку.
+
+При цьому жодних додаткових перевірок назв ролей на фронтенді робити не потрібно.
+
+## **3. Структура файлів у Next.js**
+
+Враховуючи твій підхід Feature-Sliced Design, пропоную таку структуру:
+
+```
+src/
+├── app/
+│   ├── admin/
+│   └── schemes/
+│
+├── features/
+│   └── access/
+│       ├── model/
+│       │   ├── permissions.js
+│       │   ├── useAccessStore.js
+│       │   └── useEditorModeStore.js
+│       ├── lib/
+│       │   ├── can.js
+│       │   ├── useCan.js
+│       │   ├── useCanEdit.js
+│       │   └── guardCommand.js
+│       ├── api/
+│       │   └── accessApi.js
+│       └── ui/
+│           ├── Can.jsx
+│           └── AccessButton.jsx
+│
+└── widgets/
+    └── scheme-editor/
+        ├── lib/
+        │   └── canvasController.js
+        ├── model/
+        │   └── useCanvasStore.js
+        └── ui/
+            ├── EditorCanvas.jsx
+            ├── NodeLayer.jsx
+            ├── EdgeLayer.jsx
+            └── ContextMenu.jsx
+```
+
+Не потрібно переносити наявні файли. Достатньо додати модуль `features/access` та підключити його до існуючої структури.
+
+## **4. Централізований довідник дозволів**
+
+Створюємо файл `permissions.js`.
+
+```
+export const P = Object.freeze({
+  SCHEME_VIEW: "scheme.view",
+  SCHEME_EDIT: "scheme.edit",
+  SCHEME_CREATE: "scheme.create",
+  SCHEME_DELETE: "scheme.delete",
+  SCHEME_APPROVE: "scheme.approve",
+  SCHEME_EXPORT: "scheme.export",
+
+  ATTACHMENT_VIEW: "attachment.view",
+  ATTACHMENT_MANAGE: "attachment.manage",
+
+  ALBUM_MANAGE: "album.manage",
+
+  ACCESS_MANAGE: "access.manage",
+
+  LIBRARY_MANAGE: "library.manage",
+  LIBRARY_ASSIGN: "library.assign",
+
+  AUDIT_VIEW: "audit.view",
+});
+```
+
+Це дозволить уникнути помилок у текстових назвах дозволів та використовувати автодоповнення в IDE.
+
+## **5. Що отримувати з API**
+
+Я рекомендую розділити дозволи на два рівні.
+
+**Перший — загальні можливості користувача.**
+
+```
+GET /api/access/me
+```
+
+Приклад відповіді:
+
+```
+{
+  "userId": 125,
+  "username": "user125",
+  "roles": [
+    "reader",
+    "editor",
+    "library_admin"
+  ],
+  "permissions": [
+    "library.manage",
+    "library.assign"
+  ]
+}
+```
+
+Загальні дозволи можуть використовуватися для відображення адміністративної сторінки та її вкладок. Для адміністратора конкретного цеху API додатково обмежуватиме доступні об'єкти адміністрування.
+
+**Другий — дозволи на конкретну схему.**
+
+```
+GET /api/schemes/500/access
+```
+
+Приклад:
+
+```
+{
+  "schemeId": 500,
+  "permissions": [
+    "scheme.view",
+    "scheme.edit",
+    "scheme.export",
+    "attachment.view",
+    "attachment.manage"
+  ]
+}
+```
+
+А для іншої схеми, яка належить чужому цеху:
+
+```
+{
+  "schemeId": 600,
+  "permissions": [
+    "scheme.view",
+    "scheme.export",
+    "attachment.view"
+  ]
+}
+```
+
+Таким чином на фронтенді взагалі не потрібно перевіряти `departmentId`, `unitId` або тип схеми.
+
+Для оптимізації можна повертати дозволи разом із JSON snapshot схеми, щоб не виконувати окремий HTTP-запит.
+
+## **6. Створення useAccessStore**
+
+Файл `useAccessStore.js`:
+
+```
+import { create } from "zustand";
+
+export const useAccessStore = create((set) => ({
+  userPermissions: [],
+  schemePermissions: [],
+
+  currentSchemeId: null,
+
+  userReady: false,
+  schemeReady: false,
+
+  setUserAccess: (data) =>
+    set({
+      userPermissions: data.permissions ?? [],
+      userReady: true,
+    }),
+
+  beginSchemeAccess: (schemeId) =>
+    set({
+      currentSchemeId: schemeId,
+      schemePermissions: [],
+      schemeReady: false,
+    }),
+
+  setSchemeAccess: (data) =>
+    set((state) => {
+      if (
+        state.currentSchemeId !== data.schemeId
+      ) {
+        return state;
+      }
+
+      return {
+        schemePermissions: data.permissions ?? [],
+        schemeReady: true,
+      };
+    }),
+
+  resetSchemeAccess: () =>
+    set({
+      currentSchemeId: null,
+      schemePermissions: [],
+      schemeReady: false,
+    }),
+
+  resetAccess: () =>
+    set({
+      userPermissions: [],
+      schemePermissions: [],
+      currentSchemeId: null,
+      userReady: false,
+      schemeReady: false,
+    }),
+}));
+```
+
+При відкритті нової схеми старі дозволи потрібно скидати відразу. Інакше під час завантаження нової схеми можуть короткочасно застосовуватися права попередньої.
+
+При виході користувача із системи викликаємо `resetAccess()`.
+
+## **7. Універсальні функції can() та useCan()**
+
+Тобі потрібні дві версії перевірки.
+
+`useCan()` — для React-компонентів.
+
+`can()` — для звичайних JavaScript-функцій, зокрема `canvasController`.
+
+### **Файл can.js**
+
+```
+import { useAccessStore } from "../model/useAccessStore";
+
+export function can(permission, scope = "scheme") {
+  const state = useAccessStore.getState();
+
+  if (scope === "user") {
+    return (
+      state.userReady &&
+      state.userPermissions.includes(permission)
+    );
+  }
+
+  if (scope === "scheme") {
+    return (
+      state.schemeReady &&
+      state.schemePermissions.includes(permission)
+    );
+  }
+
+  return false;
+}
+```
+
+### **Файл useCan.js**
+
+```
+import { useAccessStore } from "../model/useAccessStore";
+
+export function useCan(permission, scope = "scheme") {
+  return useAccessStore((state) => {
+    if (scope === "user") {
+      return (
+        state.userReady &&
+        state.userPermissions.includes(permission)
+      );
+    }
+
+    if (scope === "scheme") {
+      return (
+        state.schemeReady &&
+        state.schemePermissions.includes(permission)
+      );
+    }
+
+    return false;
+  });
+}
+```
+
+Обидві функції працюють із тим самим Zustand store.
+
+При цьому `useCan()` автоматично оновлює React-компонент при зміні дозволів, а `can()` отримує актуальні значення безпосередньо під час виклику функції.
+
+## **8. Як глобально розділити редактор та переглядач**
+
+Я не рекомендую створювати два окремі компоненти `ViewerCanvas` та `EditorCanvas` із дублюванням функціоналу.
+
+Краще залишити один canvas і два режими його роботи.
+
+Створюємо `useEditorModeStore.js`:
+
+```
+import { create } from "zustand";
+
+export const useEditorModeStore = create((set) => ({
+  requestedMode: "view",
+  hasEditLock: false,
+
+  setMode: (mode) =>
+    set({
+      requestedMode:
+        mode === "editor" ? "editor" : "view",
+    }),
+
+  setEditLock: (value) =>
+    set({ hasEditLock: Boolean(value) }),
+
+  resetMode: () =>
+    set({
+      requestedMode: "view",
+      hasEditLock: false,
+    }),
+}));
+```
+
+Оскільки ти також планував блокування одночасного редагування схеми двома користувачами, я одразу врахував `hasEditLock`.
+
+Створюємо `useCanEdit.js`:
+
+```
+import { useCan } from "./useCan";
+import { P } from "../model/permissions";
+import {
+  useEditorModeStore
+} from "../model/useEditorModeStore";
+
+export function useCanEdit() {
+  const hasPermission = useCan(P.SCHEME_EDIT);
+
+  const mode = useEditorModeStore(
+    (state) => state.requestedMode
+  );
+
+  const hasEditLock = useEditorModeStore(
+    (state) => state.hasEditLock
+  );
+
+  return (
+    hasPermission &&
+    mode === "editor" &&
+    hasEditLock
+  );
+}
+```
+
+Якщо механізм блокування редагування ще не впроваджений, на першому етапі можна прибрати умову `hasEditLock` з обох перевірок — React та `canvasController`.
+
+### **Інтерактивний приклад роботи режимів**
+
+Можеш змінити роль, область доступу та режим відкриття й подивитися, як повинен поводитися редактор.
+
+Роль користувачаEditor свого цеху
+
+Належність схемиСвій цех
+
+Режим відкриття
+
+ПереглянутиРедагувати
+
+Глобальний доступ до перегляду
+
+Отримано блокування редагування
+
+Фактичний режим
+
+Переглядач
+
+Перегляд
+
+Масштаб
+
+Переміщення
+
+Додати node
+
+Видалити
+
+Зберегти
+
+## **9. Як мінімізувати зміни в кнопках MUI**
+
+Є три способи. Їх можна комбінувати.
+
+### **Спосіб 1. Приховати цілу панель редагування**
+
+Це найпростіший варіант.
+
+Припустимо, у тебе є `EditorToolbar`, де розташовано 20 кнопок для додавання графічних об'єктів.
+
+Замість перевірки кожної кнопки:
+
+```
+const canEdit = useCanEdit();
+
+return (
+  <>
+    <ViewerToolbar />
+
+    {canEdit && <EditorToolbar />}
+  </>
+);
+```
+
+У результаті всі 20 кнопок автоматично недоступні в режимі перегляду.
+
+До `ViewerToolbar` можна винести масштабування, пошук обладнання, перегляд інформаційних карток та інші операції, що не змінюють схему.
+
+### **Спосіб 2. Універсальна обгортка Can**
+
+Створюємо `Can.jsx`:
+
+```
+"use client";
+
+import { useCan } from "../lib/useCan";
+
+export function Can({
+  permission,
+  scope = "scheme",
+  fallback = null,
+  children,
+}) {
+  const allowed = useCan(permission, scope);
+
+  return allowed ? children : fallback;
+}
+```
+
+Тепер будь-яку кнопку можна огорнути:
+
+```
+<Can permission={P.SCHEME_EXPORT}>
+  <Button onClick={handleExport}>
+    Експорт
+  </Button>
+</Can>
+```
+
+Або цілий блок:
+
+```
+<Can
+  permission={P.LIBRARY_MANAGE}
+  scope="user"
+>
+  <LibraryManagementPanel />
+</Can>
+```
+
+Тобто не потрібно змінювати внутрішню логіку компонента.
+
+### **Спосіб 3. Універсальна AccessButton**
+
+Якщо в тебе багато окремих кнопок із різними дозволами, можна створити власну обгортку над MUI Button.
+
+```
+import { Button } from "@mui/material";
+import { useCan } from "../lib/useCan";
+import { useCanEdit } from "../lib/useCanEdit";
+
+export function AccessButton({
+  permission,
+  scope = "scheme",
+  editorOnly = false,
+  hideWhenDenied = true,
+  disabled = false,
+  children,
+  ...props
+}) {
+  const allowed = useCan(permission, scope);
+  const canEdit = useCanEdit();
+
+  const enabled =
+    allowed && (!editorOnly || canEdit);
+
+  if (!enabled && hideWhenDenied) {
+    return null;
+  }
+
+  return (
+    <Button
+      {...props}
+      disabled={disabled || !enabled}
+    >
+      {children}
+    </Button>
+  );
+}
+```
+
+Тепер замість:
+
+```
+<Button onClick={handleSave}>
+  Зберегти
+</Button>
+```
+
+Пишемо:
+
+```
+<AccessButton
+  permission={P.SCHEME_EDIT}
+  editorOnly
+  onClick={handleSave}
+>
+  Зберегти
+</AccessButton>
+```
+
+А для адміністративної кнопки:
+
+```
+<AccessButton
+  permission={P.ACCESS_MANAGE}
+  scope="user"
+  onClick={handleGrantRole}
+>
+  Видати роль
+</AccessButton>
+```
+
+Можна аналогічно створити `AccessIconButton` на основі MUI `IconButton`.
+
+Але я б використовував такі компоненти лише там, де кнопки мають різні дозволи. Якщо вся панель призначена для редактора, краще приховувати її цілком.
+
+## **10. Як реалізувати доступи в контекстному меню**
+
+Це місце, де можна особливо суттєво скоротити кількість коду.
+
+Припустимо, зараз у тебе є контекстне меню node з великою кількістю пунктів.
+
+Я рекомендую перейти до конфігураційного підходу.
+
+```
+export const nodeMenuItems = [
+  {
+    id: "info",
+    label: "Інформаційна картка",
+    permission: P.SCHEME_VIEW,
+    action: "openNodeInfo",
+  },
+  {
+    id: "attachments",
+    label: "Вкладення",
+    permission: P.ATTACHMENT_VIEW,
+    action: "openAttachments",
+  },
+  {
+    id: "copy",
+    label: "Копіювати",
+    permission: P.SCHEME_EDIT,
+    editorOnly: true,
+    action: "copyNode",
+  },
+  {
+    id: "rotate",
+    label: "Повернути",
+    permission: P.SCHEME_EDIT,
+    editorOnly: true,
+    action: "rotateNode",
+  },
+  {
+    id: "resize",
+    label: "Змінити розмір",
+    permission: P.SCHEME_EDIT,
+    editorOnly: true,
+    action: "resizeNode",
+  },
+  {
+    id: "branch",
+    label: "Додати відгалуження ЗВТ",
+    permission: P.SCHEME_EDIT,
+    editorOnly: true,
+    action: "addBranch",
+  },
+  {
+    id: "delete",
+    label: "Видалити",
+    permission: P.SCHEME_EDIT,
+    editorOnly: true,
+    action: "deleteNode",
+  },
+];
+```
+
+А сам компонент меню стає універсальним:
+
+```
+import { Menu, MenuItem } from "@mui/material";
+import { useAccessStore } from "@/features/access/model/useAccessStore";
+import { useCanEdit } from "@/features/access/lib/useCanEdit";
+
+export function NodeContextMenu({
+  anchorPosition,
+  open,
+  onClose,
+  nodeId,
+  actions,
+}) {
+  const permissions = useAccessStore(
+    (state) => state.schemePermissions
+  );
+
+  const ready = useAccessStore(
+    (state) => state.schemeReady
+  );
+
+  const canEdit = useCanEdit();
+
+  const items = nodeMenuItems.filter((item) => {
+    if (!ready) return false;
+
+    if (!permissions.includes(item.permission)) {
+      return false;
+    }
+
+    if (item.editorOnly && !canEdit) {
+      return false;
+    }
+
+    return true;
+  });
+
+  return (
+    <Menu
+      open={open}
+      onClose={onClose}
+      anchorReference="anchorPosition"
+      anchorPosition={anchorPosition}
+    >
+      {items.map((item) => (
+        <MenuItem
+          key={item.id}
+          onClick={() => {
+            actions[item.action]?.(nodeId);
+            onClose();
+          }}
+        >
+          {item.label}
+        </MenuItem>
+      ))}
+    </Menu>
+  );
+}
+```
+
+`actions` тут — об'єкт із твоїми наявними функціями або їхніми обгортками, які передають правильні аргументи до `canvasController`.
+
+### **Як це виглядатиме для користувача**
+
+Режим перегляду
+
+Інформаційна картка
+
+Вкладення
+
+Режим редагування
+
+Інформаційна картка
+
+Вкладення
+
+Копіювати
+
+Повернути
+
+Змінити розмір
+
+Додати ЗВТ
+
+Видалити
+
+Аналогічно можна організувати меню для `edges`, `zvt`, `zvtBranch`, `notes`, `callouts`, `specTables`, `images` та `connectors`.
+
+У майбутньому при додаванні нового пункту меню ти просто вказуєш його `permission` та `editorOnly`.
+
+## **11. Найважливіше — як мінімізувати зміни в canvasController**
+
+Припустимо, у твоєму `canvasController` є 50–100 функцій.
+
+Є два основні варіанти їх захисту.
+
+### **Варіант А. Додати перевірку на початку кожної функції**
+
+Створюємо `guardCommand.js`:
+
+```
+import { can } from "./can";
+import { P } from "../model/permissions";
+import {
+  useEditorModeStore
+} from "../model/useEditorModeStore";
+
+export function canEditNow(
+  permission = P.SCHEME_EDIT
+) {
+  const {
+    requestedMode,
+    hasEditLock,
+  } = useEditorModeStore.getState();
+
+  return (
+    requestedMode === "editor" &&
+    hasEditLock &&
+    can(P.SCHEME_EDIT) &&
+    can(permission)
+  );
+}
+
+export function guardCommand(
+  permission = P.SCHEME_EDIT
+) {
+  if (!canEditNow(permission)) {
+    return false;
+  }
+
+  return true;
+}
+```
+
+Тепер у `canvasController`:
+
+**Було:**
+
+```
+function deleteNode(nodeId) {
+  // Наявна логіка видалення
+}
+```
+
+**Стало:**
+
+```
+function deleteNode(nodeId) {
+  if (!guardCommand()) return;
+
+  // Наявна логіка видалення
+}
+```
+
+Аналогічно:
+
+```
+function moveNode(nodeId, position) {
+  if (!guardCommand()) return;
+
+  // Наявна логіка
+}
+
+function rotateNode(nodeId, rotation) {
+  if (!guardCommand()) return;
+
+  // Наявна логіка
+}
+
+function addZvt(branchId) {
+  if (!guardCommand()) return;
+
+  // Наявна логіка
+}
+```
+
+Для вкладень:
+
+```
+function deleteAttachment(attachmentId) {
+  if (!guardCommand(P.ATTACHMENT_MANAGE)) {
+    return;
+  }
+
+  // Наявна логіка
+}
+```
+
+Перевага цього підходу — простота. Недолік — доведеться пройтися по всіх функціях, які змінюють схему.
+
+### **Варіант Б. Централізована обгортка функцій**
+
+**Для твого великого canvasController я б розглянув саме цей варіант.**
+
+Створюємо універсальну функцію вищого порядку:
+
+```
+import { canEditNow } from "./guardCommand";
+import { P } from "../model/permissions";
+
+export function withEditAccess(
+  handler,
+  permission = P.SCHEME_EDIT
+) {
+  return function (...args) {
+    if (!canEditNow(permission)) {
+      return;
+    }
+
+    return handler.apply(this, args);
+  };
+}
+```
+
+Припустимо, в кінці `canvasController.js` у тебе є:
+
+```
+export const canvasController = {
+  addNode,
+  deleteNode,
+  moveNode,
+  rotateNode,
+  resizeNode,
+  addEdge,
+  deleteEdge,
+  addZvt,
+  deleteZvt,
+  openNodeInfo,
+  zoomIn,
+  zoomOut,
+};
+```
+
+Тоді достатньо змінити саме цей блок:
+
+```
+export const canvasController = {
+  addNode: withEditAccess(addNode),
+  deleteNode: withEditAccess(deleteNode),
+  moveNode: withEditAccess(moveNode),
+  rotateNode: withEditAccess(rotateNode),
+  resizeNode: withEditAccess(resizeNode),
+
+  addEdge: withEditAccess(addEdge),
+  deleteEdge: withEditAccess(deleteEdge),
+
+  addZvt: withEditAccess(addZvt),
+  deleteZvt: withEditAccess(deleteZvt),
+
+  openNodeInfo,
+  zoomIn,
+  zoomOut,
+};
+```
+
+Внутрішні реалізації функцій взагалі не змінюються.
+
+### **Варіант В. Автоматичне обгортання всього canvasController**
+
+Можна піти ще далі.
+
+Створити два об'єкти: функції перегляду та функції редагування.
+
+```
+const viewerCommands = {
+  zoomIn,
+  zoomOut,
+  fitToScreen,
+  selectNode,
+  openNodeInfo,
+  searchEquipment,
+};
+
+const editorCommands = {
+  addNode,
+  deleteNode,
+  moveNode,
+  rotateNode,
+  resizeNode,
+
+  addEdge,
+  deleteEdge,
+  updateEdge,
+
+  addZvt,
+  deleteZvt,
+  addBranch,
+  deleteBranch,
+
+  addNote,
+  deleteNote,
+
+  copyNode,
+  pasteNode,
+
+  undo,
+  redo,
+
+  saveScheme,
+  importScheme,
+};
+```
+
+Далі автоматично огортаємо всі функції редагування:
+
+```
+function protectEditorCommands(commands) {
+  return Object.fromEntries(
+    Object.entries(commands).map(
+      ([name, handler]) => [
+        name,
+        withEditAccess(handler),
+      ]
+    )
+  );
+}
+```
+
+Фінальний експорт:
+
+```
+export const canvasController = {
+  ...viewerCommands,
+
+  ...protectEditorCommands(editorCommands),
+
+  deleteAttachment: withEditAccess(
+    deleteAttachment,
+    P.ATTACHMENT_MANAGE
+  ),
+};
+```
+
+**Це дозволяє захистити десятки функцій, не змінюючи їхні внутрішні реалізації.**
+
+При цьому всі існуючі виклики залишаються такими самими:
+
+```
+canvasController.deleteNode(nodeId);
+
+canvasController.moveNode(nodeId, position);
+
+canvasController.rotateNode(nodeId, 90);
+```
+
+Але тепер перед виконанням функції автоматично перевіряється доступ.
+
+Є важливе обмеження: якщо десь у проєкті імпортуються оригінальні незахищені функції напряму або компоненти викликають мутації Zustand без `canvasController`, ця обгортка їх не захистить. Такі точки входу потрібно знайти й окремо доопрацювати.
+
+Для операцій перегляду, які також потребують окремих дозволів, наприклад експорту або читання вкладень, варто використовувати аналогічну обгортку на основі `can()`, але без вимоги режиму редактора.
+
+## **12. Що змінювати на рівні Konva**
+
+Захист `canvasController` не означає, що можна взагалі не змінювати Konva-компоненти.
+
+Наприклад, якщо node має `draggable={true}`, користувач зможе візуально переміщувати його, навіть якщо контролер відхилить збереження координат.
+
+Тому на рівні Konva достатньо зробити кілька типових змін.
+
+### **NodeLayer**
+
+```
+function NodeLayer() {
+  const canEdit = useCanEdit();
+
+  const nodes = useCanvasStore(
+    (state) => state.nodes
+  );
+
+  return (
+    <Layer>
+      {nodes.map((node) => (
+        <NodeComponent
+          key={node.id}
+          node={node}
+          editable={canEdit}
+        />
+      ))}
+    </Layer>
+  );
+}
+```
+
+Універсальний `NodeComponent`:
+
+```
+<Group
+  x={node.x}
+  y={node.y}
+  draggable={editable}
+  onDragEnd={
+    editable ? handleDragEnd : undefined
+  }
+  onTransformEnd={
+    editable ? handleTransformEnd : undefined
+  }
+  onClick={handleSelect}
+  onDblClick={handleOpenInfo}
+  onContextMenu={handleContextMenu}
+>
+  {/* Графічний компонент */}
+</Group>
+```
+
+Тут важливо, що `onClick`, `onDblClick` та `onContextMenu` залишаються доступними для переглядача, якщо відповідні обробники не змінюють схему.
+
+Не потрібно встановлювати `listening={false}` для всього NodeLayer, оскільки тоді перестане працювати перегляд інформаційних карток.
+
+### **TransformerLayer**
+
+Замість перевірки кожного елемента трансформації:
+
+```
+const canEdit = useCanEdit();
+
+return (
+  <>
+    <NodeLayer />
+    <EdgeLayer />
+    <ZvtLayer />
+
+    {canEdit && <TransformerLayer />}
+    {canEdit && <AnchorEditLayer />}
+  </>
+);
+```
+
+Таким чином можна централізовано відключити:
+
+- рамки зміни розмірів;
+- точки трансформації;
+- редагування анкорів;
+- інтерактивне створення ліній;
+- допоміжні інструменти редактора.
+
+Звичайні графічні шари продовжують відображатися.
+
+## **13. Інформаційні картки nodes та edges**
+
+Тобі не потрібно створювати дві різні інформаційні картки.
+
+Можна залишити одну й передавати їй `readOnly`.
+
+```
+function NodeInfoCard({ node }) {
+  const canEdit = useCanEdit();
+
+  return (
+    <>
+      <TextField
+        label="Назва обладнання"
+        value={node.name ?? ""}
+        onChange={handleNameChange}
+        slotProps={{
+          input: {
+            readOnly: !canEdit,
+          },
+        }}
+      />
+
+      <TextField
+        label="Діаметр"
+        value={node.diameter ?? ""}
+        onChange={handleDiameterChange}
+        slotProps={{
+          input: {
+            readOnly: !canEdit,
+          },
+        }}
+      />
+
+      {canEdit && (
+        <Button onClick={handleSave}>
+          Зберегти
+        </Button>
+      )}
+    </>
+  );
+}
+```
+
+Для великих форм можна використовувати контекст форми або обгортку над `TextField`, яка автоматично встановлює `readOnly`.
+
+Але функція фактичного збереження інформаційної картки також повинна бути захищена в контролері.
+
+## **14. Як реалізувати різні права на адміністративній сторінці**
+
+Тут твоя модель дозволів буде особливо корисною.
+
+Наприклад, є такі користувачі:
+
+- Адміністратор доступів — може видавати ролі.
+- Адміністратор бібліотеки — може завантажувати графічні елементи.
+- Адміністратор цеху — може призначати графічні елементи своєму цеху.
+- Суперадміністратор — має всі відповідні дозволи.
+
+Замість створення чотирьох адміністративних сторінок робимо одну з динамічним набором вкладок.
+
+```
+const adminTabs = [
+  {
+    id: "access",
+    label: "Налаштування доступу",
+    permission: P.ACCESS_MANAGE,
+    Component: AccessManagement,
+  },
+  {
+    id: "library",
+    label: "Бібліотека графічних елементів",
+    permission: P.LIBRARY_MANAGE,
+    Component: GraphicLibrary,
+  },
+  {
+    id: "assign",
+    label: "Прив'язка елементів до цехів",
+    permission: P.LIBRARY_ASSIGN,
+    Component: LibraryAssignments,
+  },
+  {
+    id: "audit",
+    label: "Журнал дій",
+    permission: P.AUDIT_VIEW,
+    Component: AuditLog,
+  },
+];
+```
+
+Компонент `AdminPage.jsx`:
+
+```
+import { useState } from "react";
+import { Tabs, Tab, Box } from "@mui/material";
+
+export default function AdminPage() {
+  const [selected, setSelected] = useState(null);
+
+  const permissions = useAccessStore(
+    (state) => state.userPermissions
+  );
+
+  const ready = useAccessStore(
+    (state) => state.userReady
+  );
+
+  const availableTabs = adminTabs.filter(
+    (tab) => permissions.includes(tab.permission)
+  );
+
+  if (!ready) {
+    return <div>Завантаження...</div>;
+  }
+
+  if (!availableTabs.length) {
+    return <div>Немає доступу</div>;
+  }
+
+  const activeTab =
+    availableTabs.find(
+      (tab) => tab.id === selected
+    ) ?? availableTabs[0];
+
+  const ActiveComponent = activeTab.Component;
+
+  return (
+    <Box sx={{ display: "flex", gap: 3 }}>
+      <Tabs
+        orientation="vertical"
+        value={activeTab.id}
+        onChange={(_, value) => setSelected(value)}
+      >
+        {availableTabs.map((tab) => (
+          <Tab
+            key={tab.id}
+            value={tab.id}
+            label={tab.label}
+          />
+        ))}
+      </Tabs>
+
+      <Box sx={{ flex: 1 }}>
+        <ActiveComponent />
+      </Box>
+    </Box>
+  );
+}
+```
+
+### **Приклад адміністративного UI**
+
+Функціональна роль користувачаСуперадміністратор
+
+**Адміністративна панель**
+
+Налаштування доступуГрафічна бібліотекаПрив'язка до цехівЖурнал дій
+
+### **Графічна бібліотека**
+
+Управління графічними елементами
+
+Арматура
+
+Насос
+
+Ємність
+
+\+ Додати елемент
+
+Демонстрація принципу відображення вкладок відповідно до функціональних дозволів.
+
+На головній сторінці кнопку переходу до адміністративної панелі також можна відображати, якщо користувач має хоча б один адміністративний дозвіл.
+
+```
+const adminPermissions = [
+  P.ACCESS_MANAGE,
+  P.LIBRARY_MANAGE,
+  P.LIBRARY_ASSIGN,
+  P.AUDIT_VIEW,
+];
+
+const showAdminPage = userPermissions.some(
+  (permission) =>
+    adminPermissions.includes(permission)
+);
+```
+
+Тут взагалі не має значення, як називається роль користувача.
+
+## **15. Що робити з useCanvasStore**
+
+Це залежить від того, наскільки централізовано в тебе зараз реалізовані зміни об'єктів.
+
+Якщо архітектура така:
+
+```
+UI → canvasController → useCanvasStore
+```
+
+Тоді централізована обгортка `canvasController` закриє більшість штатних операцій.
+
+Але якщо є така архітектура:
+
+```
+NodeComponent ────────→ useCanvasStore
+ContextMenu ──────────→ useCanvasStore
+KeyboardHandler ──────→ useCanvasStore
+canvasController ─────→ useCanvasStore
+```
+
+Тоді потрібно захистити ще й основні мутації Zustand.
+
+Наприклад, якщо є:
+
+```
+updateNode: (id, patch) =>
+  set((state) => ({
+    nodes: state.nodes.map((node) =>
+      node.id === id
+        ? { ...node, ...patch }
+        : node
+    ),
+  })),
+```
+
+Можна змінити на:
+
+```
+updateNode: (id, patch) => {
+  if (!canEditNow()) return;
+
+  set((state) => ({
+    nodes: state.nodes.map((node) =>
+      node.id === id
+        ? { ...node, ...patch }
+        : node
+    ),
+  }));
+},
+```
+
+Але не потрібно блокувати абсолютно всі функції Zustand.
+
+| Функція store      | Потрібна перевірка редагування            |
+| ------------------ | ----------------------------------------- |
+| `addNode`          | Так                                       |
+| `updateNode`       | Так                                       |
+| `deleteNode`       | Так                                       |
+| `updateEdge`       | Так                                       |
+| `addZvt`           | Так                                       |
+| `updateSheet`      | Так                                       |
+| `undo` / `redo`    | Так                                       |
+| `selectNode`       | Ні                                        |
+| `setSelectedIds`   | Ні                                        |
+| `setZoom`          | Ні                                        |
+| `setStagePosition` | Ні                                        |
+| `loadSnapshot`     | Ні, якщо це завантаження дозволеної схеми |
+| `resetCanvas`      | Ні, якщо це очищення стану при навігації  |
+
+Особливо важливо не заблокувати `loadSnapshot`, інакше переглядач не зможе завантажити схему.
+
+Водночас `importSnapshot`, який замінює вміст поточної схеми, повинен вимагати права редагування.
+
+## **16. Як працюватиме обмеження за цехом та unit**
+
+Припустимо, користувач має такі призначення:
+
+| Роль          | Scope  | Тип       |
+| ------------- | ------ | --------- |
+| reader        | GLOBAL | ALL       |
+| editor        | Цех 10 | equipment |
+| library_admin | Цех 10 | —         |
+
+Тоді поведінка системи буде такою:
+
+| Функціонал                        | Доступ                        |
+| --------------------------------- | ----------------------------- |
+| Перегляд обладнання цеху 10       | Так                           |
+| Редагування обладнання цеху 10    | Так                           |
+| Перегляд обладнання цеху 20       | Так                           |
+| Редагування обладнання цеху 20    | Ні                            |
+| Перегляд схем будівель            | Так                           |
+| Редагування схем будівель         | Ні                            |
+| Адміністративна сторінка          | Так                           |
+| Управління бібліотекою свого цеху | Так, у межах виданих дозволів |
+| Видача ролей                      | Ні                            |
+
+При переході між схемами змінюється лише `schemePermissions` у `useAccessStore`.
+
+Усі кнопки, меню, трансформації та функції контролера автоматично починають працювати відповідно до нового набору дозволів.
+
+Для адміністративних операцій загальний дозвіл відкриває відповідну вкладку, а API визначає, з якими саме цехами, користувачами та графічними елементами адміністратор може працювати.
+
+## **17. Покроковий алгоритм впровадження у твій наявний проєкт**
+
+Я б розбив цю роботу на вісім етапів.
+
+### **Чекліст імплементації**
+
+0 з 8
+
+1\. Створити features/access
+
+permissions.js, useAccessStore, can, useCan, Can, guardCommand.
+
+2\. Підключити отримання дозволів
+
+Завантажувати загальні дозволи при вході та ефективні дозволи при відкритті схеми.
+
+3\. Розділити режими роботи
+
+Залишити mode в URL, додати useEditorModeStore та useCanEdit.
+
+4\. Захистити canvasController
+
+Розділити експортовані функції на viewerCommands та editorCommands. Автоматично огорнути функції редагування.
+
+5\. Доопрацювати панелі інструментів
+
+Приховувати цілі панелі замість перевірки кожної кнопки.
+
+6\. Доопрацювати контекстні меню
+
+Додати permission та editorOnly у конфігурації пунктів меню.
+
+7\. Доопрацювати Konva та Zustand
+
+Відключити draggable, трансформації та прямі незахищені мутації store.
+
+8\. Підключити адміністративну сторінку
+
+Динамічні вкладки, дозволи функціональних ролей та перевірки API.
+
+## **18. Наскільки реально можна скоротити обсяг роботи**
+
+Припустимо, умовно у твоєму проєкті є 100 функцій контролера, 50 кнопок, 8 контекстних меню та 10 графічних шарів.
+
+| Компонент           | Без централізації              | Запропонований підхід              |
+| ------------------- | ------------------------------ | ---------------------------------- |
+| canvasController    | 100 окремих перевірок          | Групування та автоматична обгортка |
+| Панель інструментів | 50 перевірок кнопок            | Кілька перевірок цілих панелей     |
+| Контекстні меню     | Перевірка кожного пункту       | Один універсальний фільтр          |
+| Konva Layers        | Перевірки кожного обробника    | Спільний `editable`                |
+| Адмінпанель         | Перевірки назв ролей           | Єдина конфігурація вкладок         |
+| Цехи та unit        | Перевірки в різних компонентах | Ефективні дозволи від API          |
+| Гарячі клавіші      | Окремі перевірки               | Виклики захищеного контролера      |
+
+Це умовний приклад, а не оцінка фактичної кількості файлів у твоєму проєкті.
+
+## **19. Чого я не рекомендую робити**
+
+Не варто створювати окремі редактори для кожної ролі, дублювати Konva-компоненти, зберігати `isAdmin` та `isEditor` у десятках місць або перевіряти належність до цеху в кожній кнопці.
+
+Також не потрібно виконувати запит до API при кожному переміщенні node, кліку або відкритті контекстного меню. Усі ці перевірки працюватимуть локально через Zustand, практично не створюючи додаткового навантаження на сервер.
+
+API перевірятиме права при читанні та записі захищених ресурсів. При відкликанні ролі можна використати наявний WebSocket-механізм `socket.on("update")`, щоб ініціювати повторне завантаження дозволів. Незалежно від WebSocket сервер повинен відхилити наступну заборонену операцію.
+
+## **Моя підсумкова рекомендація для твого проєкту**
+
+Я б зробив основний акцент на трьох механізмах:
+
+**Автоматична обгортка canvasController**
+
+Розділити функції на `viewerCommands` та `editorCommands`. Це дозволить максимально зберегти наявний код.
+
+**Групове управління UI**
+
+Приховувати цілі панелі, використовувати конфігураційні контекстні меню та адміністративні вкладки.
+
+**Ефективні дозволи від API**
+
+Не переносити складну логіку цехів, unit та функціональних ролей у Next.js. Отримувати готові дозволи та зберігати їх у Zustand.
+
+**Важливе уточнення:** я не бачу актуального вмісту твого `canvasController.js` та `useCanvasStore.js`, тому наведені назви методів і структура експорту є прикладами інтеграції. Я також свідомо об'єднав більшість графічних операцій під дозволом `scheme.edit`, щоб не ускладнювати систему.
+
+Для наступного етапу доцільно сформувати єдиний TXT-пакет із усіма цими файлами, включно з автоматичним обгортанням `canvasController`, універсальним контекстним меню, адміністративними вкладками та підключенням до наявного API. Це буде найбільш практичний спосіб впровадити систему без масштабного рефакторингу редактора.

@@ -1,0 +1,231 @@
+ACCESS SYSTEM v3.0 — АЛЬБОМ СХЕМ
+Частина 05/05 — адміністративна панель MUI та завершення Admin API
+Контракт: 01_oracle_access_v3_final.txt, 02_api_access_v3.txt, 03_frontend_access_v3.txt, 04_canvas_integration_v3.txt.
+JavaScript, Next.js App Router, MUI, Express, Oracle 21. Не використовувати старі admin-пакети.
+
+1. ПОЛІТИКА І ВСТАНОВЛЕННЯ
+Зберігаємо admin.js частини 02 як ядро grant/revoke/catalog/roles. Нижче додаємо нові маршрути, а не дублюємо наявні. Локальний адміністратор бачить користувачів своїх активних підрозділів і видає тільки reader/editor відповідно до authorizeTarget частини 02. Глобальний суперадміністратор керує кастомними ролями, але не видає super_administrator через HTTP. Кастомні ролі не отримують access.*. Системні ролі не редагуються. Групи дозволів — лише UI, не успадкування permissions. Довідники груп і типів змінює DBA. Аудит та моніторинг усіх lease у цій версії доступні лише глобальному адміністратору з відповідним permission (а force unlock — тільки global superadmin). Не показуємо lockToken.
+Бібліотека: глобальний library.manage керує спільними елементами; library.assign обмежується підрозділом та типом. Не надаємо локальному адміністратору можливість змінювати глобальний BLOB. Фактичні graph_assets/graph_element_assets і таблиця користувачів не надані: адаптери обов'язкові, SQL для них не вигадуємо.
+Backend: src/features/access/adminExtra.js, adminAdapters.js. Frontend: src/features/admin-access/{api.js,AdminPage.jsx}; src/app/admin/page.jsx. MUI та Zustand вже встановлені у частині 03.
+
+2. SQL — виконати один раз після частини 01
+-- Розширення журналу для бібліотеки. Oracle DDL робить implicit commit.
+ALTER TABLE ACCESS_AUDIT DROP CONSTRAINT CK_AUD_ACTION;
+ALTER TABLE ACCESS_AUDIT ADD CONSTRAINT CK_AUD_ACTION CHECK (ACTION IN ('GRANT','REVOKE','UPDATE','BOOTSTRAP','ROLE_CREATE','ROLE_UPDATE','ROLE_DISABLE','ROLE_PERMISSIONS','TYPE_CHANGE','GROUP_CHANGE','LOCK_OVERRIDE','LIBRARY_CREATE','LIBRARY_UPDATE','LIBRARY_DELETE','LIBRARY_ASSIGN','LIBRARY_UNASSIGN'));
+CREATE INDEX IX_AUD_CREATED ON ACCESS_AUDIT(CREATED_AT,ID);
+-- Перед міграцією перевірити USER_CONSTRAINTS та USER_INDEXES; не запускати повторно.
+
+3. BACKEND
+=== adminAdapters.js ===
+export function createAdminAdapters(impl){
+ const names=['searchUsers','libraryList','libraryCreate','libraryUpdate','libraryDelete','libraryElement','libraryAssign','libraryUnassign'];
+ for(const n of names)if(typeof impl?.[n]!=='function')throw new Error('Missing admin adapter: '+n);
+ return Object.freeze({...impl});
+}
+// searchUsers(c,{userId,username,orgIds,limit}): повертає [{userId,username,displayName}].
+// orgIds=null означає глобальний пошук, [] — жодного результату. SQL JOIN/EXISTS
+// ACCESS_USER_ORG з ACTIVE=1 та ORG_UNIT_ID IN дозволених ID. Фільтрувати активних
+// користувачів, username точний або prefix з escaped LIKE, bind variables, limit 50.
+// libraryList(c,{global,targets,offset,limit}): лише дозволені метадані, без BLOB;
+// targets — [{kind,id,typeId}] з дозволених grants, типи включають descendants.
+// Для локального assigner повертати тільки елементи, дозволені для призначення
+// хоча б одній цілі. Не повертати чужі department-private assets.
+// libraryCreate(c,body,who), libraryUpdate(c,id,body,who), libraryDelete(c,id,who):
+// використовувати наявний сервіс graph_assets/graph_element_assets. Валідувати
+// метадані, assetId, MIME, hash, ownership, references. Delete не видаляє BLOB,
+// на який посилаються схеми. Upload існуючим захищеним endpoint (див. розділ 6).
+// libraryElement(c,id): авторитетний {id,schemeTypeId}; null якщо не існує.
+// libraryAssign/Unassign(c,{elementId,kind,scopeId},who): ідемпотентний запис
+// зв'язку елемент-підрозділ; перевірити, що елемент можна призначити цій цілі,
+// зокрема приватність/власника. Усі write adapters працюють на переданому c,
+// без commit/rollback/close, без зовнішніх необоротних side effects.
+
+=== adminExtra.js ===
+import express from 'express';
+import oracledb from 'oracledb';
+import {query,exec} from './db.js';
+import {wrap,id,deny,ApiError} from './errors.js';
+import {actor} from './middleware.js';
+import {grants} from './repository.js';
+const global=(g,p)=>g.some(x=>x.PERMISSION_CODE===p&&x.SCOPE_TYPE==='GLOBAL'&&x.SCHEME_TYPE_ID===null);
+const superCan=(g,p)=>g.some(x=>x.ROLE_CODE==='super_administrator'&&x.PERMISSION_CODE===p&&x.SCOPE_TYPE==='GLOBAL'&&x.SCHEME_TYPE_ID===null);
+const mutex=c=>query(c,"SELECT ID FROM ACCESS_ROLE WHERE CODE='super_administrator' FOR UPDATE WAIT 5");
+const bad=()=>{throw new ApiError(400,'INVALID_INPUT');};
+const page=req=>{const offset=Number(req.query.offset??0);if(!Number.isSafeInteger(offset)||offset<0||offset>100000)bad();return {offset,limit:50};};
+async function audit(c,who,action,details){await exec(c,'INSERT INTO ACCESS_AUDIT(ACTOR_USER_ID,ACTION,DETAILS_JSON) VALUES(:who,:action,:details)',{who,action,details:{val:JSON.stringify(details),type:oracledb.CLOB}});}
+async function orgs(c,g,p){
+ const rows=await query(c,`SELECT o.ID,o.TITLE,o.ORG_KIND,o.PARENT_ID FROM ACCESS_ORG_UNIT o LEFT JOIN ACCESS_ORG_UNIT d ON d.ID=o.PARENT_ID WHERE o.ACTIVE=1 AND (o.ORG_KIND='DIVISION' OR (d.ACTIVE=1 AND d.ORG_KIND='DIVISION')) ORDER BY o.TITLE`);
+ return rows.filter(o=>g.some(x=>x.PERMISSION_CODE===p&&(x.SCOPE_TYPE==='GLOBAL'||(x.SCOPE_TYPE==='DIVISION'&&(x.SCOPE_ID===o.ID||x.SCOPE_ID===o.PARENT_ID))||(x.SCOPE_TYPE==='UNIT'&&x.SCOPE_ID===o.ID))));
+}
+async function covers(c,parent,child){return parent===null||(child!==null&&(await query(c,'SELECT 1 FROM ACCESS_V_TYPE_PATH WHERE ANCESTOR_ID=:parent AND DESCENDANT_ID=:child',{parent,child})).length>0);}
+export function adminExtraRoutes(authenticate,db,business,adapters){
+ const r=express.Router();r.use(authenticate);r.use((req,res,next)=>{res.set('Cache-Control','no-store');next();});
+ r.get('/users',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  const g=await grants(c,actor(req));if(!g.some(x=>x.PERMISSION_CODE==='access.users.read'))deny();
+  const userId=req.query.userId==null?null:id(req.query.userId),username=req.query.username??null;
+  if((userId===null)===(username===null)||username!==null&&(typeof username!=='string'||username.trim().length<2||username.length>100))bad();
+  const orgIds=global(g,'access.users.read')?null:(await orgs(c,g,'access.users.read')).map(o=>o.ID);
+  if(orgIds?.length===0)return [];
+  return adapters.searchUsers(c,{userId,username,orgIds,limit:50});
+ }))));
+ r.get('/orgs',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  const g=await grants(c,actor(req)),p=req.query.permission??'access.assignments.grant';
+  if(!['access.assignments.grant','library.assign'].includes(p)||!g.some(x=>x.PERMISSION_CODE===p))deny();return orgs(c,g,p);
+ }))));
+ r.get('/roles/:roleId/permissions',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  if(!superCan(await grants(c,actor(req)),'access.roles.manage'))deny();
+  return (await query(c,'SELECT PERMISSION_ID FROM ACCESS_ROLE_PERMISSION WHERE ROLE_ID=:roleId',{roleId:id(req.params.roleId)})).map(x=>x.PERMISSION_ID);
+ }))));
+ r.get('/roles/:roleId/impact',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  if(!superCan(await grants(c,actor(req)),'access.roles.manage'))deny();
+  const [x]=await query(c,'SELECT COUNT(DISTINCT USER_ID) USERS,COUNT(*) ASSIGNMENTS FROM ACCESS_ASSIGNMENT WHERE ROLE_ID=:roleId AND ACTIVE=1 AND REVOKED_AT IS NULL',{roleId:id(req.params.roleId)});return x;
+ }))));
+ r.get('/audit',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  if(!global(await grants(c,actor(req)),'access.audit.read'))deny();
+  return query(c,'SELECT ID,ACTOR_USER_ID,TARGET_USER_ID,ACTION,ASSIGNMENT_ID,ROLE_CODE,CREATED_AT FROM ACCESS_AUDIT ORDER BY CREATED_AT DESC,ID DESC OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY',page(req));
+ }))));
+ r.get('/locks',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  if(!global(await grants(c,actor(req)),'scheme.lock.override'))deny();
+  const rows=await query(c,`SELECT l.SCHEME_ID,l.USER_ID,TO_CHAR(l.ACQUIRED_AT AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.FF6"Z"') ACQUIRED_AT,TO_CHAR(l.EXPIRES_AT AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') EXPIRES_AT,s.ALBUM_ID,s.REVISION FROM ACCESS_SCHEME_LOCK l JOIN ACCESS_SCHEME_RESOURCE s ON s.ID=l.SCHEME_ID WHERE l.EXPIRES_AT>SYSTIMESTAMP ORDER BY l.SCHEME_ID OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY`,page(req));
+  for(const row of rows)row.USERNAME=await business.displayName(c,row.USER_ID);return rows;
+ }))));
+ r.post('/locks/:schemeId/override',wrap(async(req,res)=>{await db.tx(async c=>{
+  const who=actor(req),schemeId=id(req.params.schemeId),reason=req.body?.reason,acquiredAt=req.body?.acquiredAt;
+  if(typeof reason!=='string'||reason.trim().length<5||reason.length>500||typeof acquiredAt!=='string')bad();
+  await mutex(c);if(!superCan(await grants(c,who),'scheme.lock.override'))deny();
+  if(!(await query(c,'SELECT ID FROM ACCESS_SCHEME_RESOURCE WHERE ID=:schemeId FOR UPDATE WAIT 5',{schemeId})).length)throw new ApiError(404,'SCHEME_NOT_FOUND');
+  if(!superCan(await grants(c,who),'scheme.lock.override'))deny();
+  const [l]=await query(c,`SELECT USER_ID,TO_CHAR(ACQUIRED_AT AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.FF6"Z"') ACQUIRED_AT FROM ACCESS_SCHEME_LOCK WHERE SCHEME_ID=:schemeId AND EXPIRES_AT>SYSTIMESTAMP`,{schemeId});
+  if(!l||l.ACQUIRED_AT!==acquiredAt)throw new ApiError(409,'LOCK_CHANGED');
+  await exec(c,'DELETE FROM ACCESS_SCHEME_LOCK WHERE SCHEME_ID=:schemeId',{schemeId});await audit(c,who,'LOCK_OVERRIDE',{schemeId,previousUserId:l.USER_ID,reason});
+ });res.sendStatus(204);}));
+ r.get('/library',wrap(async(req,res)=>res.json(await db.read(async c=>{
+  const g=await grants(c,actor(req)),full=global(g,'library.manage');
+  const targets=g.filter(x=>x.PERMISSION_CODE==='library.assign'&&['GLOBAL','DIVISION','UNIT'].includes(x.SCOPE_TYPE)).map(x=>({kind:x.SCOPE_TYPE,id:x.SCOPE_ID,typeId:x.SCHEME_TYPE_ID}));
+  if(!full&&!targets.length)deny();return adapters.libraryList(c,{global:full,targets,...page(req)});
+ }))));
+ for(const [method,path,operation,action] of [['post','/library','libraryCreate','LIBRARY_CREATE'],['put','/library/:elementId','libraryUpdate','LIBRARY_UPDATE'],['delete','/library/:elementId','libraryDelete','LIBRARY_DELETE']]){
+  r[method](path,wrap(async(req,res)=>{const result=await db.tx(async c=>{
+   const who=actor(req);await mutex(c);if(!global(await grants(c,who),'library.manage'))deny();
+   const elementId=req.params.elementId==null?null:id(req.params.elementId);
+   const value=operation==='libraryCreate'?await adapters[operation](c,req.body,who):operation==='libraryDelete'?await adapters[operation](c,elementId,who):await adapters[operation](c,elementId,req.body,who);
+   await audit(c,who,action,{elementId:elementId??value?.id});return value;
+  });if(method==='delete')res.sendStatus(204);else res.status(method==='post'?201:200).json(result);}));
+ }
+ for(const [method,operation,action] of [['post','libraryAssign','LIBRARY_ASSIGN'],['delete','libraryUnassign','LIBRARY_UNASSIGN']]){
+  r[method]('/library/:elementId/assignments',wrap(async(req,res)=>{await db.tx(async c=>{
+   const who=actor(req),elementId=id(req.params.elementId),kind=req.body?.kind,scopeId=id(req.body?.scopeId);if(!['DIVISION','UNIT'].includes(kind))bad();
+   await mutex(c);const g=await grants(c,who),element=await adapters.libraryElement(c,elementId);if(!element)throw new ApiError(404,'ELEMENT_NOT_FOUND');
+   const target=(await orgs(c,g,'library.assign')).find(o=>o.ID===scopeId&&o.ORG_KIND===kind);if(!target)deny();
+   let allowed=false;for(const x of g){if(x.PERMISSION_CODE==='library.assign'&&(x.SCOPE_TYPE==='GLOBAL'||x.SCOPE_TYPE==='DIVISION'&&(x.SCOPE_ID===target.ID||x.SCOPE_ID===target.PARENT_ID)||x.SCOPE_TYPE==='UNIT'&&x.SCOPE_ID===target.ID)&&await covers(c,x.SCHEME_TYPE_ID,element.schemeTypeId))allowed=true;}
+   if(!allowed)deny();await adapters[operation](c,{elementId,kind,scopeId},who);await audit(c,who,action,{elementId,kind,scopeId});
+  });res.sendStatus(204);}));
+ }return r;
+}
+
+4. ПІДКЛЮЧЕННЯ EXPRESS
+У integration.js частини 02 імпортувати createAdminAdapters та adminExtraRoutes.
+До mountAccess додати параметр adminAdapters, а після створення db/business:
+ app.use('/api/admin/access',adminExtraRoutes(authenticate,db,business,createAdminAdapters(adminAdapters)));
+Існуючий adminRoutes залишити. Обидва монтуються перед errorHandler. Не дублювати старі незахищені routes. У admin.js частини 02 для catalog додати access.assignments.revoke до переліку дозволів читання довідника. Видача ролей та revoke вже реалізовані у частині 02. Для локального revoke без права читання список не відкриваємо: видавати також access.assignments.read. Після commit можна повідомити socket update; не надсилати token, snapshot чи повний аудит усім клієнтам. Heartbeat залишається остаточним механізмом виявлення втрати lease.
+
+5. FRONTEND
+=== api.js ===
+import {request} from '../access/api';
+const root='/admin/access';
+export const get=(path)=>request(root+path);
+export const send=(path,method,body)=>request(root+path,{method,body});
+export const searchUsers=(value,byId)=>get('/users?'+new URLSearchParams({[byId?'userId':'username']:value}));
+
+=== AdminPage.jsx ===
+'use client';
+import React,{useEffect,useState,useRef} from 'react';
+import {Box,Stack,Button,TextField,MenuItem,Checkbox,FormControlLabel,Typography,Alert,Tabs,Tab,Paper,Table,TableHead,TableBody,TableRow,TableCell,Dialog,DialogTitle,DialogContent,DialogActions} from '@mui/material';
+import {useCan} from '../access/policy';
+import {P} from '../access/permissions';
+import {get,send,searchUsers} from './api';
+const empty={roles:[],groups:[],permissions:[],types:[]};
+function useLoad(path,initial){
+ const [data,setData]=useState(initial),[error,setError]=useState(null),[version,setVersion]=useState(0);
+ useEffect(()=>{let live=true;setData(initial);setError(null);if(path)get(path).then(x=>{if(live)setData(x);}).catch(e=>{if(live)setError(e.code||e.message);});return()=>{live=false;};},[path,version]);
+ return {data,error,reload:()=>setVersion(v=>v+1)};
+}
+function useAction(){const [busy,setBusy]=useState(false),[error,setError]=useState(null);const running=useRef(false);return {busy,error,run:async(fn)=>{if(running.current)return;running.current=true;setBusy(true);setError(null);try{await fn();}catch(e){setError(e.code||e.message);}finally{running.current=false;setBusy(false);}}};}
+function ErrorLine({value}){return value?<Alert severity="error">{value}</Alert>:null;}
+function SelectField({label,value,onChange,items}){return <TextField select fullWidth size="small" label={label} value={value} onChange={e=>onChange(e.target.value)}>{items.map(x=><MenuItem key={String(x.value)} value={x.value}>{x.label}</MenuItem>)}</TextField>;}
+function GridTable({columns,rows,actions}){return <Box sx={{overflowX:'auto'}}><Table size="small"><TableHead><TableRow>{columns.map(([k,t])=><TableCell key={k}>{t}</TableCell>)}{actions&&<TableCell>Дії</TableCell>}</TableRow></TableHead><TableBody>{rows.map((row,i)=><TableRow key={row.ID??row.userId??row.SCHEME_ID??i}>{columns.map(([k])=><TableCell key={k}>{String(row[k]??'—')}</TableCell>)}{actions&&<TableCell>{actions(row)}</TableCell>}</TableRow>)}</TableBody></Table></Box>;}
+function Users(){
+ const [q,setQ]=useState(''),[byId,setById]=useState(false),[users,setUsers]=useState([]),[selected,setSelected]=useState(null);
+ const canSearch=useCan(P.ACCESS_USERS_READ,'user'),canRead=useCan(P.ACCESS_READ,'user'),canGrant=useCan(P.ACCESS_GRANT,'user'),canRevoke=useCan(P.ACCESS_REVOKE,'user');
+ const a=useAction(),catalog=useLoad('/catalog',empty),org=useLoad(canGrant?'/orgs':null,[]),assignments=useLoad(canRead&&selected?`/users/${selected.userId}/assignments`:null,[]);
+ const [role,setRole]=useState(''),[kind,setKind]=useState('DIVISION'),[scope,setScope]=useState(''),[type,setType]=useState(''),[until,setUntil]=useState('');
+ return <Stack spacing={2}><ErrorLine value={a.error||catalog.error||org.error||assignments.error}/>
+ {canSearch&&<Stack direction="row" spacing={1}><TextField size="small" label={byId?'User ID':'Username'} value={q} onChange={e=>setQ(e.target.value)}/><FormControlLabel label="ID" control={<Checkbox checked={byId} onChange={e=>setById(e.target.checked)}/>}/><Button disabled={a.busy||!q.trim()} onClick={()=>a.run(async()=>{setSelected(null);setUsers(await searchUsers(q.trim(),byId));})}>Знайти</Button></Stack>}
+ <GridTable columns={[["userId","ID"],["username","Логін"],["displayName","Ім’я"]]} rows={users} actions={u=><Button onClick={()=>setSelected(u)}>Вибрати</Button>}/>
+ {selected&&<><Typography variant="h6">{selected.displayName??selected.username}</Typography>
+ {canGrant&&<Paper variant="outlined" sx={{p:2}}><Stack spacing={2}>
+ <SelectField label="Роль" value={role} onChange={setRole} items={catalog.data.roles.filter(r=>r.ACTIVE===1&&r.CODE!=='super_administrator').map(r=>({value:r.ID,label:r.TITLE}))}/>
+ <SelectField label="Scope" value={kind} onChange={v=>{setKind(v);setScope('');}} items={['GLOBAL','DIVISION','UNIT','ALBUM','SCHEME'].map(v=>({value:v,label:v}))}/>
+ {['DIVISION','UNIT'].includes(kind)?<SelectField label="Підрозділ" value={scope} onChange={setScope} items={org.data.filter(o=>o.ORG_KIND===kind).map(o=>({value:o.ID,label:o.TITLE}))}/>:kind!=='GLOBAL'&&<TextField label="ID ресурсу" value={scope} onChange={e=>setScope(e.target.value)}/>}
+ <SelectField label="Тип схеми" value={type} onChange={setType} items={[{value:'',label:'Усі типи'},...catalog.data.types.filter(t=>t.ACTIVE===1).map(t=>({value:t.ID,label:t.TITLE}))]}/>
+ <TextField type="datetime-local" label="Діє до (локальний час)" InputLabelProps={{shrink:true}} value={until} onChange={e=>setUntil(e.target.value)}/>
+ <Button variant="contained" disabled={a.busy||!role||(kind!=='GLOBAL'&&!scope)} onClick={()=>a.run(async()=>{await send('/assignments','POST',{userId:selected.userId,roleId:Number(role),scopeType:kind,scopeId:kind==='GLOBAL'?null:Number(scope),schemeTypeId:type===''?null:Number(type),validTo:until?new Date(until).toISOString():null});assignments.reload();})}>Видати роль</Button></Stack></Paper>}
+ {canRead&&<GridTable columns={[["ROLE_CODE","Роль"],["SCOPE_TYPE","Scope"],["SCOPE_ID","ID"],["SCHEME_TYPE_ID","Тип"],["VALID_TO","Діє до"],["ACTIVE","Активна"]]} rows={assignments.data} actions={r=>canRevoke&&r.ACTIVE===1&&<Button color="error" disabled={a.busy} onClick={()=>{if(window.confirm('Відкликати роль?'))a.run(async()=>{await send(`/assignments/${r.ID}`,'DELETE');assignments.reload();});}}>Відкликати</Button>}/> }</>}
+ </Stack>;
+}
+function PermissionTree({groups,permissions,chosen,setChosen}){
+ const toggle=(ids,on)=>setChosen(old=>on?[...new Set([...old,...ids])]:old.filter(x=>!ids.includes(x)));
+ const render=(parent,seen)=>groups.filter(g=>g.PARENT_ID===parent&&!seen.has(g.ID)).map(g=>{const next=new Set([...seen,g.ID]);const items=permissions.filter(p=>p.GROUP_ID===g.ID);return <Box key={g.ID} sx={{pl:2,borderLeft:'1px solid',borderColor:'divider',my:1}}><Typography fontWeight={600}>{g.TITLE}</Typography>{items.map(p=><FormControlLabel key={p.ID} sx={{display:'block'}} label={`${p.TITLE} (${p.CODE})`} control={<Checkbox checked={chosen.includes(p.ID)} onChange={e=>toggle([p.ID],e.target.checked)}/>}/>)}{render(g.ID,next)}</Box>;});
+ return <Box>{render(null,new Set())}{permissions.filter(p=>p.GROUP_ID==null).map(p=><FormControlLabel key={p.ID} label={p.CODE} control={<Checkbox checked={chosen.includes(p.ID)} onChange={e=>toggle([p.ID],e.target.checked)}/>}/>)}</Box>;
+}
+function Roles(){
+ const cat=useLoad('/catalog',empty),a=useAction(),[role,setRole]=useState(''),[code,setCode]=useState(''),[title,setTitle]=useState(''),[chosen,setChosen]=useState([]),[ready,setReady]=useState(true);
+ const current=cat.data.roles.find(r=>r.ID===role);const impact=useLoad(role?`/roles/${role}/impact`:null,null);
+ useEffect(()=>{let live=true;setChosen([]);setReady(!role);if(role)get(`/roles/${role}/permissions`).then(x=>{if(live){setChosen(x);setReady(true);}}).catch(()=>{if(live)setReady(false);});return()=>{live=false;};},[role]);
+ const permitted=cat.data.permissions.filter(p=>!p.CODE.startsWith('access.'));
+ return <Stack spacing={2}><ErrorLine value={a.error||cat.error||impact.error}/><SelectField label="Роль" value={role} onChange={setRole} items={[{value:'',label:'Нова роль'},...cat.data.roles.filter(r=>r.IS_SYSTEM===0&&r.ACTIVE===1).map(r=>({value:r.ID,label:r.TITLE}))]}/>
+ {!role&&<><TextField label="Код" value={code} onChange={e=>setCode(e.target.value)}/><TextField label="Назва" value={title} onChange={e=>setTitle(e.target.value)}/></>}
+ {role&&<Alert severity="warning">Зміна вплине на {impact.data?.USERS??'…'} користувачів із активними записами призначень (включно з простроченими).</Alert>}
+ {ready&&<PermissionTree groups={cat.data.groups} permissions={permitted} chosen={chosen} setChosen={setChosen}/>}
+ <Button variant="contained" disabled={a.busy||!ready||!chosen.length||(!role&&(!code||!title))} onClick={()=>{if(role&&!window.confirm('Змінити дозволи для всіх носіїв ролі?'))return;a.run(async()=>{await send(role?`/roles/${role}/permissions`:'/roles',role?'PUT':'POST',role?{permissions:chosen}:{code,title,permissions:chosen});cat.reload();impact.reload();if(!role){setCode('');setTitle('');setChosen([]);}});}}>Зберегти роль</Button>
+ {current&&<Button color="error" disabled={a.busy} onClick={()=>{if(window.confirm('Деактивувати роль для всіх користувачів?'))a.run(async()=>{await send(`/roles/${role}`,'DELETE');setRole('');cat.reload();});}}>Деактивувати</Button>}</Stack>;
+}
+function Paged({path,columns,actions}){const [offset,setOffset]=useState(0),list=useLoad(`${path}?offset=${offset}`,[]);return <Stack spacing={1}><ErrorLine value={list.error}/><Button onClick={list.reload}>Оновити</Button><GridTable columns={columns} rows={list.data} actions={actions?row=>actions(row,list.reload):null}/><Stack direction="row"><Button disabled={!offset} onClick={()=>setOffset(v=>Math.max(0,v-50))}>Назад</Button><Button disabled={list.data.length<50} onClick={()=>setOffset(v=>v+50)}>Далі</Button></Stack></Stack>;}
+function Locks(){const a=useAction(),[selected,setSelected]=useState(null),[reason,setReason]=useState('');return <Stack><ErrorLine value={a.error}/><Paged path="/locks" columns={[["SCHEME_ID","Схема"],["USERNAME","Редактор"],["ACQUIRED_AT","Початок UTC"],["EXPIRES_AT","До UTC"]]} actions={(row,reload)=><Button color="error" onClick={()=>{setReason('');setSelected({row,reload});}}>Розблокувати</Button>}/><Dialog open={!!selected} onClose={()=>!a.busy&&setSelected(null)}><DialogTitle>Примусове розблокування</DialogTitle><DialogContent><Alert severity="warning">Редактор втратить можливість зберегти зміни. Узгодьте завершення роботи.</Alert><TextField fullWidth multiline label="Причина" value={reason} onChange={e=>setReason(e.target.value)} sx={{mt:2}}/><ErrorLine value={a.error}/></DialogContent><DialogActions><Button disabled={a.busy} onClick={()=>setSelected(null)}>Скасувати</Button><Button color="error" disabled={a.busy||reason.trim().length<5} onClick={()=>a.run(async()=>{await send(`/locks/${selected.row.SCHEME_ID}/override`,'POST',{reason,acquiredAt:selected.row.ACQUIRED_AT});selected.reload();setSelected(null);})}>Підтвердити</Button></DialogActions></Dialog></Stack>;}
+function Library(){
+ const manage=useCan(P.LIBRARY_MANAGE,'user'),assign=useCan(P.LIBRARY_ASSIGN,'user'),org=useLoad(assign?'/orgs?permission=library.assign':null,[]),a=useAction();
+ const [selected,setSelected]=useState(null),[scope,setScope]=useState(''),[title,setTitle]=useState(''),[assetId,setAssetId]=useState(''),[version,setVersion]=useState(0);
+ return <Stack spacing={2}><ErrorLine value={a.error||org.error}/>{manage&&<Paper variant="outlined" sx={{p:2}}><Stack spacing={1}><TextField label="Назва елемента" value={title} onChange={e=>setTitle(e.target.value)}/><TextField label="ID вже завантаженого asset" value={assetId} onChange={e=>setAssetId(e.target.value)}/><Button disabled={a.busy||!title||!assetId} onClick={()=>a.run(async()=>{await send('/library','POST',{title,assetId:Number(assetId)});setVersion(v=>v+1);setTitle('');setAssetId('');})}>Створити</Button></Stack></Paper>}
+ <Paged key={version} path="/library" columns={[["id","ID"],["title","Назва"],["schemeTypeId","Тип"]]} actions={(row,reload)=><Stack direction="row">{assign&&<Button onClick={()=>setSelected(row)}>Призначення</Button>}{manage&&<><Button onClick={()=>{const t=window.prompt('Нова назва',row.title);if(t)a.run(async()=>{await send(`/library/${row.id}`,'PUT',{title:t});reload();});}}>Змінити</Button><Button color="error" onClick={()=>{if(window.confirm('Видалити елемент?'))a.run(async()=>{await send(`/library/${row.id}`,'DELETE');reload();});}}>Видалити</Button></>}</Stack>}/>
+ {selected&&assign&&<Paper variant="outlined" sx={{p:2}}><Stack spacing={1}><Typography>{selected.title}</Typography><SelectField label="Підрозділ" value={scope} onChange={setScope} items={org.data.map(o=>({value:o.ID,label:o.TITLE}))}/>{['POST','DELETE'].map(method=><Button key={method} disabled={a.busy||!scope} onClick={()=>a.run(async()=>{const o=org.data.find(x=>x.ID===scope);await send(`/library/${selected.id}/assignments`,method,{kind:o.ORG_KIND,scopeId:o.ID});setVersion(v=>v+1);})}>{method==='POST'?'Призначити':'Відкликати призначення'}</Button>)}</Stack></Paper>}
+ </Stack>;
+}
+function Audit(){return <Paged path="/audit" columns={[["CREATED_AT","Дата UTC"],["ACTOR_USER_ID","Адміністратор"],["ACTION","Дія"],["TARGET_USER_ID","Користувач"],["ROLE_CODE","Роль"]]}/>;}
+export default function AdminPage(){
+ const users=useCan([P.ACCESS_USERS_READ,P.ACCESS_READ],'user'),roles=useCan(P.ACCESS_ROLES_MANAGE,'user'),manage=useCan(P.LIBRARY_MANAGE,'user'),assign=useCan(P.LIBRARY_ASSIGN,'user'),locks=useCan(P.LOCK_OVERRIDE,'user'),audit=useCan(P.AUDIT_READ,'user');
+ const tabs=[['users','Користувачі та доступи',Users,users],['roles','Функціональні ролі',Roles,roles],['library','Графічна бібліотека',Library,manage||assign],['locks','Активні редактори',Locks,locks],['audit','Журнал дій',Audit,audit]].filter(t=>t[3]);
+ const [tab,setTab]=useState('users');const active=tabs.find(t=>t[0]===tab)??tabs[0];if(!active)return <Alert severity="info">Немає доступних адміністративних функцій або права ще завантажуються.</Alert>;
+ const Component=active[2];return <Box sx={{p:3}}><Typography variant="h5" sx={{mb:2}}>Адміністрування</Typography><Tabs orientation="vertical" value={active[0]} onChange={(_,v)=>setTab(v)} sx={{float:{md:'left'},minWidth:220,mr:3}}>{tabs.map(t=><Tab key={t[0]} value={t[0]} label={t[1]}/>)}</Tabs><Box sx={{overflow:'hidden',minWidth:0}}><Component key={active[0]}/></Box></Box>;
+}
+
+=== src/app/admin/page.jsx ===
+import AdminPage from '../../features/admin-access/AdminPage';
+export default function Page(){return <AdminPage/>;}
+
+6. ІНТЕГРАЦІЯ ГРАФІЧНОЇ БІБЛІОТЕКИ
+У тебе вже є upload/sync BLOB, preview, favorites, graph_assets та graph_element_assets. Не створювати дублікати таблиць. UI вище — базове керування метаданими та призначеннями; замінити форму створення на існуючий uploader/preview за потреби. Upload endpoint має перевіряти global library.manage на сервері, обмежувати розмір, перевіряти реальний MIME, санітизувати SVG (або заборонити активний SVG), перевіряти hash та посилання. Не дозволяти довільні URL/файлові шляхи. Для favorite звичайного редактора — окремий персональний endpoint, не library.manage. При видачі бібліотеки редактору перевіряти department scope і тип поточної схеми. Прямий GET BLOB також захищати; не покладатися на приховану кнопку.
+
+7. ПЕРЕВІРКИ ТА ВВЕДЕННЯ В ЕКСПЛУАТАЦІЮ
+- Виконати 01 final, SQL розділу 2 цього пакета; bootstrap DBA.
+- Підключити 02, 03, 04, потім 05; використовувати єдиний pool та auth store.
+- AdminPage має монтуватися після завантаження /access/me з частини 03; при logout очищати store та демонтувати сторінку. Після зміни ролей оновлювати /access/me та права поточної схеми через наявний session refresh. Не вважати userPermissions глобальними правами.
+- Reader не має admin tabs, прямий HTTP 403. Local admin не бачить чужих користувачів, не видає чужий scope/тип, не подовжує власний строк. UI може показати ширший каталог ролей/типів, але сервер відхиляє неприпустимі комбінації.
+- Library admin без access.* не бачить ролі; assigner не може upload/delete; локальний assigner не призначає чужому цеху або чужому типу.
+- Custom role: створити, видати, змінити permissions, перевірити наступний GET/heartbeat/save; деактивувати, перевірити 403. Не дозволяти access.* через кастомну роль.
+- Force unlock: отримати lease, відкрити список, розблокувати, перевірити audit і відмову старого token. Якщо між переглядом і дією lease змінився, 409 LOCK_CHANGED. Одночасний save серіалізується через рядок ACCESS_SCHEME_RESOURCE.
+- Перевірити rollback бібліотечної операції при помилці audit; не логувати токени.
+- Пагінація 50, ручне оновлення locks/audit, без polling кожну секунду.
+- Перед production перевірити всі старі routes та адаптери, виконати інтеграційні тести на Oracle 21, перевірити CSRF/CORS/HTTPS, індекси та pool.
+
+8. МЕЖІ ГОТОВНОСТІ
+Це завершальний інтеграційний пакет до частин 01–04, не заміна їхніх модулів. Невідомі бізнес-таблиці вимагають восьми адаптерів admin та восьми business із частини 02. Не реалізовано універсальний uploader, перегляд BLOB, редагування довідників типів/груп через HTTP, детальний перегляд JSON аудиту. Дерево дозволів підтримує вкладені групи та вибір окремих дозволів; груповий checkbox можна додати як UI-операцію над явним списком ID. Preview впливу показує кількість активних записів, не точний прогноз effective permissions. SQL/JSX та реальні інтеграції не виконано на твоєму сервері. П'ять пакетів формують основу рішення, але production readiness залежить від адаптерів та тестів.
